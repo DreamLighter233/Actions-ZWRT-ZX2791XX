@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
-# =============================================================
 # prepare-rust.sh —— 用 runner 的 rustup 替代 rustc 源码自举（省 30~60 分钟）
-#
-#   关键：target triple 必须向 feed 要、不能自己拼 —— 读
-#   feeds/packages/lang/rust/rust-values.mk 的 RUSTC_TARGET_ARCH，
-#   才能保证 CI 装的 target 与 OpenWrt 期望的一致。
-# ★ 全部软失败：rustup 缺失 / feed 结构不同 / 目标装不上，都只 warning 并
-#   退回源码自举。用法: bash prepare-rust.sh <openwrt_dir>
-# =============================================================
+#   target triple 必须向 feed 的 rust-values.mk 要，不能自己拼；★ 全部软失败，失败退回源码自举。
+#   用法: bash prepare-rust.sh <openwrt_dir>
 
 set -uo pipefail
 
@@ -22,33 +16,25 @@ REPORT="$REPORT_DIR/rust-toolchain.txt"
 log() { echo "$1" | tee -a "$REPORT"; }
 warn() { echo "::warning::$1"; echo "跳过: $1" >> "$REPORT"; }
 
-# 「退回源码自举」必须真的让 OpenWrt 重编 rust：缓存恢复的 staging_dir 常带着
-# 上一轮的 .rust_installed 戳，只打一行 warning 什么都不做的话，package/compile
-# 认为 rust 已就绪、0.03 秒跳过 —— 于是拿着一个没有目标 std 的旧 rustc 去编
-# Rust 包，报 error[E0463]: can't find crate for `std`（run #292 就是这么挂的）。
+# 退回源码自举必须真的清掉 .rust_installed 戳，否则 package/compile 认为 rust 已就绪，
+# 拿着缺目标 std 的旧 rustc 去编 Rust 包 → error[E0463]: can't find crate for `std`。
 clear_rust_stamps() {
-  # 新布局下 tools/rust 用 staging_dir/host/stamp/.rust_files / .rust_dirs 记录
-  # 预编译组件安装清单，bail 时把它们删掉会让 world 重做 Host/Install、
-  # 触发组件下载；这里清戳是旧布局「让 rust-prebuilt.mk 的 Host/Install 重跑」
-  # 的逻辑，新布局不适用。
+  # 新布局（tools/rust）用 .rust_files / .rust_dirs 记录预编译组件清单，清戳会让 world 重做
+  # Host/Install 并触发组件下载；此处清戳只对旧布局有意义，新布局不清。
   [ "${RUST_NEW_LAYOUT:-0}" = "1" ] && return 0
   for d in "$PWD"/staging_dir/host/stamp "$PWD"/staging_dir/hostpkg/stamp; do
     [ -d "$d" ] && rm -f "$d"/.rust_* 2>/dev/null
   done
   return 0
 }
-# 报告落到 build-logs（成功/退回复源都做）：失败时随 artifact 上传，
-# 下次不用再猜「到底用的哪个 rustc、有没有目标 std」。
+# 报告落到 build-logs（成功 / 退回都写），失败时随 artifact 上传
 save_report() {
   local d="${GITHUB_WORKSPACE:-$PWD}/build-logs"
   mkdir -p "$d" 2>/dev/null && cp -f "$REPORT" "$d/rust-toolchain.txt" 2>/dev/null
   return 0
 }
-# ⚠ bail 是软失败（exit 0），workflow 那个步骤带 continue-on-error: true：
-#   中途退出不会让 job 变红，但 4.5 段（补 cargo/rustc 软链接）就跑不到了，
-#   make 展开 $(CARGO) 时得到不存在的命令 → Error 127（run #458）。
-#   所以新布局在 bail 前也独立补一次入口，哪怕 std 装不上，至少不让编译
-#   卡在 "command not found" 这种含糊错误上。
+# ⚠ bail 是软失败（exit 0），所以必须在 bail 之前就补好 cargo/rustc 入口：
+#   否则 make 展开 $(CARGO) 报 Error 127。
 bail() {
   warn "$1"
   clear_rust_stamps
@@ -60,21 +46,8 @@ bail() {
 : > "$REPORT"
 log "===== Rust 预编译工具链 ====="
 
-# ---------------------------------------------------------------
-# 0. 前置检查
-# ---------------------------------------------------------------
-# 新 Rust 布局（2026-12-23）：immortalwrt 主仓自带 tools/rust +
-# include/rust-package.mk / include/rust-values.mk，并由
-# config/check-rust-prebuilt.sh 决定预编译工具链（runner 的 x86_64-gnu 默认可用）。
-#
-# ⚠ 不能在这里直接 exit 0（run #457 的教训）：本脚本下面 4.5 段还负责把
-#   cargo / rustc / rustdoc 软链接放进 staging_dir，1~4 段负责装目标平台 std。
-#   缓存命中时 workflow 的 `Build tools & toolchain` 被跳过，tools/rust 的
-#   Host/Install 不会跑，这条路径没人补：include/rust-values.mk 里
-#   CARGO:=$(STAGING_DIR)/host/bin/cargo 指向的文件不存在，make 执行
-#   $(CARGO) 时报 Error 127（Rust 包编译失败）。
-# 所以新布局只是「不注入 ci-prebuilt.mk」（那个 Makefile 已不存在），
-# 其余照做，且额外补 $(STAGING_DIR)/host/bin 这条新路径。
+# 0. 前置检查 —— 新布局（immortalwrt 主仓自带 tools/rust 与 include/rust-*.mk）不再注入 ci-prebuilt.mk，
+# ⚠ 但仍要装目标 std、补 staging_dir 的 cargo/rustc 软链接（缓存命中时 tools/install 被跳过）。
 RUST_NEW_LAYOUT=0
 RUST_VALUES_MK="feeds/packages/lang/rust/rust-values.mk"
 if [ -f "$PWD/include/rust-package.mk" ] && [ -d "$PWD/tools/rust" ]; then
@@ -94,16 +67,8 @@ if [ "$RUST_NEW_LAYOUT" != "1" ]; then
   fi
 fi
 
-# ---------------------------------------------------------------
-# 1. 向 feed 要 target triple
-#
-#   REAL_GNU_TARGET_NAME 依赖 ARCH，而 ARCH 不在 .config 里 —— 它由
-#   target/linux/<board>[/<subtarget>]/target.mk 赋值。只 include rules.mk 时
-#   ARCH 为空，算出来是 "-unknown-linux"，rustup 把开头的 '-' 当选项拆：
-#     error: unexpected argument '-u' found
-#   所以必须带 BOARD/SUBTARGET 让 target.mk 一起展开；万一还是拿不到，
-#   就从 target.mk 里直接读 ARCH 兜底（rust-values.mk 也是拿它拼的）。
-# ---------------------------------------------------------------
+# 1. 向 feed 要 target triple（必须带 BOARD/SUBTARGET：ARCH 来自 target.mk，不在 .config；
+#    拿不到就直接读 target.mk 的 ARCH 兜底）。
 BOARD=""
 for b in $(sed -n 's/^CONFIG_TARGET_\([a-zA-Z0-9_]*\)=y$/\1/p' .config 2>/dev/null); do
   [ -f "target/linux/$b/Makefile" ] && { BOARD="$b"; break; }
@@ -119,9 +84,7 @@ if [ -n "$BOARD" ]; then
   fi
 fi
 
-# OpenWrt 默认 musl。本步骤跑在 defconfig 之前，种子 .config 里通常还没有
-# CONFIG_USE_MUSL（那是 defconfig 才展开出来的）；原来默认 gnu，于是装了 gnu
-# 的 std，而真实 cargo 用 aarch64-unknown-linux-musl → E0463（run #294）。
+# 本步骤在 defconfig 之前，种子 .config 通常没有 CONFIG_USE_MUSL；默认按 gnu 装会与 musl 实际不符 → E0463。
 LIBC=musl
 grep -q '^CONFIG_USE_GLIBC=y' .config 2>/dev/null && LIBC=gnu
 grep -q '^CONFIG_USE_UCLIBC=y' .config 2>/dev/null && LIBC=uclibc
@@ -153,7 +116,7 @@ MAKE
 fi
 RUST_TARGET_RAW="$RUST_TARGET"
 
-# 部分树 TARGET_SUFFIX 为空，算出来停在 <arch>-unknown-linux，补上 libc 段
+# 部分树 TARGET_SUFFIX 为空，结果停在 <arch>-unknown-linux，需补上 libc 段
 case "$RUST_TARGET" in
   *-linux) RUST_TARGET="${RUST_TARGET}-${LIBC}" ;;
 esac
@@ -176,8 +139,7 @@ if [ -z "$RUST_TARGET" ]; then
 fi
 log "Rust target: $RUST_TARGET（make 原始值: ${RUST_TARGET_RAW:-空}）"
 
-# 探测上下文（defconfig 前、种子 .config）与真实构建上下文可能算出不同 libc。
-# 两个都装：多 20 MB / 几秒，换来「cargo 用哪个都有 std」。
+# 探测上下文与真实构建的 libc 可能不同：两个都装（多 20 MB），保证 cargo 用哪个都有 std。
 ARCH_PART=$(printf '%s' "$RUST_TARGET" | cut -d- -f1)
 RUST_TARGETS="$RUST_TARGET"
 for lc in musl gnu; do
@@ -189,9 +151,7 @@ for lc in musl gnu; do
 done
 log "Rust targets（主 + 兜底）: $RUST_TARGETS"
 
-# ---------------------------------------------------------------
 # 2. 找 rustup（runner 预装，但 PATH 未必包含 ~/.cargo/bin）
-# ---------------------------------------------------------------
 RUSTUP_BIN=$(command -v rustup || true)
 if [ -z "$RUSTUP_BIN" ]; then
   for c in "$HOME/.cargo/bin/rustup" /usr/bin/rustup /usr/local/bin/rustup; do
@@ -207,9 +167,7 @@ RUST_TOOLCHAIN=$(rustup show active-toolchain 2>/dev/null | awk '{print $1}')
 [ -n "$RUST_TOOLCHAIN" ] || RUST_TOOLCHAIN=stable
 log "Rust toolchain: $RUST_TOOLCHAIN"
 
-# ---------------------------------------------------------------
 # 3. 装对应的 target
-# ---------------------------------------------------------------
 for t in $RUST_TARGETS; do
   if rustup target add --toolchain "$RUST_TOOLCHAIN" "$t" >>"$REPORT" 2>&1; then
     log "已安装 std: $t"
@@ -223,10 +181,7 @@ if [ -z "$RUST_ROOT" ] || [ ! -d "$RUST_ROOT" ]; then
   bail "Rust: rustc --print sysroot 失败，退回源码自举"
 fi
 
-# ---------------------------------------------------------------
-# 4. 校验：target 的 std 与三个工具必须真的在
-#    否则后面编译会因为缺 std 而失败，不如现在就退回
-# ---------------------------------------------------------------
+# 4. 校验：target std 与三个工具必须真的在，否则立刻退回源码自举
 if [ ! -d "$RUST_ROOT/lib/rustlib/$RUST_TARGET/lib" ]; then
   bail "Rust: 缺 $RUST_TARGET 的 std（$RUST_ROOT/lib/rustlib/$RUST_TARGET/lib），退回源码自举"
 fi
@@ -236,15 +191,7 @@ for t in cargo rustc rustdoc; do
   fi
 done
 
-# ---------------------------------------------------------------
-# 4.4 可选：按 feed 的版本另装一个 toolchain（RUST_PIN_FEED=1）
-#
-#   默认用 runner 的 stable —— 0 秒，够用。但 stable 会随镜像升级，
-#   同一个 commit 隔几周编出来的 rust 二进制 codegen 可能不同。
-#   要求「产物可复现 / 与官方构建逐字节接近」时打开这个开关：
-#   它读 feeds/packages/lang/rust/Makefile 的 PKG_VERSION，
-#   装一个同版本 toolchain（约 1~3 分钟），失败就退回 runner 的。
-# ---------------------------------------------------------------
+# 4.4 可选 RUST_PIN_FEED=1：按 feed 的 PKG_VERSION 另装同版本 toolchain（默认用 runner stable，0 秒）
 if [ "${RUST_PIN_FEED:-0}" = "1" ]; then
   if [ "$RUST_NEW_LAYOUT" = "1" ]; then
     FEED_VER=$(sed -n 's/^RUST_VERSION:=//p' include/rust-values.mk 2>/dev/null | head -1 | tr -d ' \r')
@@ -275,27 +222,15 @@ if [ "${RUST_PIN_FEED:-0}" = "1" ]; then
   fi
 fi
 
-# ---------------------------------------------------------------
-# 4.5 把 staging_dir 里那三个 rust 入口无条件改指向刚验证过的 toolchain
-#   缓存命中时 host/bin/rustc 是上次构建留下的东西：可能是指向别的 toolchain
-#   的符号链接，也可能是自举出来的真二进制（sysroot = staging_dir/host，里面
-#   没有目标 std）。两种情况都会让 Rust 包报 E0463。Host/Install 只在 stamp
-#   失效时才重跑、不会自己修，所以这里直接改写，并把 .rust_installed 清掉让
-#   OpenWrt 也认这个新链接。
-# ---------------------------------------------------------------
+# 4.5 把 cargo / rustc / rustdoc 无条件指向刚验证的 toolchain（缓存里可能是指向旧 toolchain 的链接或自举的真二进制），
+#     并清旧布局的 .rust_installed 戳让 OpenWrt 认这个新链接。
 HOSTBIN="$PWD/staging_dir/host/bin"
 mkdir -p "$HOSTBIN"
 for t in cargo rustc rustdoc; do
   ln -sfn "$RUST_ROOT/bin/$t" "$HOSTBIN/$t"
 done
 
-# ⚠ 新布局的 include/rust-values.mk 在 CONFIG_USE_RUST_TOOLCHAIN 未设时把
-#   CARGO/RUSTC 定义成 $(STAGING_DIR)/host/bin/cargo|rustc，即
-#   staging_dir/target-<...>/host/bin/ —— 与上面的 staging_dir/host/bin 不是同一个目录。
-#   旧布局 rust-prebuilt.mk 的 Host/Install 恰好是往 $(STAGING_DIR)/host/bin 放软链接，
-#   新布局不再注入那个文件，缓存命中时 tools/install 又被跳过，这条路径就空了：
-#   make 展开 $(CARGO) 后执行不存在的命令 → Error 127（Rust 包）。
-#   这里对所有 staging_dir/target-* 都补一份，覆盖两种 CARGO 定义。
+# ⚠ 新布局下 CARGO 可能是 staging_dir/target-*/host/bin/，所有 target-* 也补一份，覆盖两种定义。
 for d in "$PWD"/staging_dir/target-*; do
   [ -d "$d" ] || continue
   TB="$d/host/bin"
@@ -306,10 +241,7 @@ for d in "$PWD"/staging_dir/target-*; do
   log "已补齐: ${TB#$PWD/}/{cargo,rustc,rustdoc} → $RUST_ROOT/bin/"
 done
 
-# 旧布局：戳不清掉，Host/Install 不重跑，链接就还是缓存里那个（指向上一个 toolchain）。
-# 新布局不清戳：tools/rust 是 tools 包，戳机制不同（.rust_files / .rust_dirs +
-# host-build 的 installed 戳），清了反而会让 world 重做整个 Host/Install，
-# 触发预编译组件下载；缓存命中时 tools/install 本就跳过，软链接已够用。
+# 旧布局要清戳让 Host/Install 重跑；新布局清戳会让 world 重做整个 Host/Install（触发组件下载），不清。
 if [ "$RUST_NEW_LAYOUT" != "1" ]; then
   rm -f "$PWD"/staging_dir/host/stamp/.rust_installed "$PWD"/staging_dir/hostpkg/stamp/.rust_installed 2>/dev/null
 fi
@@ -319,8 +251,7 @@ SYSROOT=$("$EFF" --print sysroot 2>/dev/null || true)
 log "实际使用的 rustc: $("$EFF" --version 2>&1 | head -1)"
 log "其 sysroot: ${SYSROOT:-未知}"
 
-# 冒烟：--emit=metadata 不链接，2 秒就能证伪 —— 缺 std 在这儿暴露，
-# 而不是等 45 分钟后在 Rust 包编译时报 E0463
+# 冒烟测试：--emit=metadata 不链接，缺 std 立刻暴露
 if printf 'pub fn ci_probe() {}\n' > "$REPORT_DIR/stdprobe.rs" 2>/dev/null; then
   SMOKE_OK=0
   for t in $RUST_TARGETS; do
@@ -338,12 +269,7 @@ if printf 'pub fn ci_probe() {}\n' > "$REPORT_DIR/stdprobe.rs" 2>/dev/null; then
   [ "$SMOKE_OK" = 1 ] || bail "Rust: 主 target $RUST_TARGET 没通过冒烟，退回源码自举"
 fi
 
-# ---------------------------------------------------------------
-# 4.6 版本对照：feed 期望的 rustc vs runner 实际提供的
-#   runner 的 stable 省 30~60 分钟，但不一定等于 feed pin 的版本 —— codegen
-#   随版本变，产物不完全相同；极少数 crate 在新版上会报错（版本相关，不是
-#   静默错误）。两个版本号并排打出来，出问题时一眼能判断是不是版本引起的。
-# ---------------------------------------------------------------
+# 4.6 并排打印 feed 期望的 rustc 版本与 runner 实际版本（版本不同 codegen 不同，便于定位）
 if [ "$RUST_NEW_LAYOUT" = "1" ]; then
   FEED_RUST_VER=$(sed -n 's/^RUST_VERSION:=//p' include/rust-values.mk 2>/dev/null | head -1 | tr -d ' \r')
 else
@@ -357,12 +283,7 @@ if [ -n "${FEED_RUST_VER:-}" ] && [ -n "${RUNNER_RUST_VER:-}" ] \
   log "  把 workflow 的 RUST_PIN_FEED 设为 1，会按 feed 的版本另装一个 toolchain。"
 fi
 
-# ---------------------------------------------------------------
-# 5. 注入 ci-prebuilt.mk，替换源码自举
-#
-#    必须在 OpenWrt 展开 HostBuild 规则【之前】插入，
-#    所以 sed 插到 $(eval $(call HostBuild)) 之前。
-# ---------------------------------------------------------------
+# 5. 注入 ci-prebuilt.mk 替换源码自举（必须插在 $(eval $(call HostBuild)) 之前）
 if [ "$RUST_NEW_LAYOUT" != "1" ]; then
 {
   printf 'CI_RUST_ROOT:=%s\n' "$RUST_ROOT"
@@ -370,14 +291,11 @@ if [ "$RUST_NEW_LAYOUT" != "1" ]; then
 } > "$RUST_FEED/ci-prebuilt.mk"
 
 RUST_MAKEFILE="$RUST_FEED/Makefile"
-# perl 需要从环境里拿这两个字面量（避免 shell 转义把 $ 吃掉）
+# perl 需要字面量，避免 shell 转义吃掉 $
 export CI_MARKER='include ./ci-prebuilt.mk'
 export CI_HOSTBUILD='$(eval $(call HostBuild))'
 
-# ⚠ 必须用 perl，不能用 sed -i：
-#   GNU sed 处理含 `$` 的模式（$(eval $(call HostBuild))）时，
-#   -i 原地模式下 i\ 命令会静默失效 —— 实测插入不进去且不报错。
-#   perl 的 \Q...\E 把整串当字面量，可靠得多。
+# ⚠ 必须用 perl：GNU sed -i 对含 $(...) 的 i\ 模式静默失效
 MARKER='include ./ci-prebuilt.mk'
 HOSTBUILD='$(eval $(call HostBuild))'
 
@@ -390,10 +308,7 @@ perl -i -pe '
 if ! grep -Fxq "$MARKER" "$RUST_MAKEFILE"; then
   bail "Rust: 注入 ci-prebuilt.mk 失败，退回源码自举"
 fi
-# ⚠ 别把 $HOSTBUILD 直接放进带 $(...) 的字符串：
-#   它的内容是字面量 $(eval $(call HostBuild))，
-#   双引号里的 $(...) 会被 shell 当命令替换执行，
-#   直接报 "意外令牌附近语法错误 '('"（第147行就是这么炸的）。
+# ⚠ $HOSTBUILD 是字面量 $(eval $(call HostBuild))，放进双引号会被当命令替换
 log "注入: $MARKER（在 HostBuild 求值之前）"
 else
   log "新布局：不注入 ci-prebuilt.mk（feeds/packages/lang/rust/Makefile 已不存在）；cargo/rustc 由上面 4.5 的软链接提供"
@@ -403,8 +318,7 @@ fi
 log "✅ 使用 runner 的 Rust（$RUST_TOOLCHAIN），跳过源码自举（省 30~60 分钟）"
 [ "$RUST_NEW_LAYOUT" != "1" ] && sha256sum "$RUST_MAKEFILE" >> "$REPORT"
 
-# 新布局：再独立复核一次 $(CARGO) 两种可能路径（幂等 + 写进报告），
-# 编译前 workflow 也会再调一次，双保险。
+# 新布局：再复核一次 $(CARGO) 两种可能路径（幂等）
 [ "$RUST_NEW_LAYOUT" = "1" ] && bash "$SCRIPT_DIR/ensure-rust-links.sh" "$PWD" >> "$REPORT" 2>&1 || true
 
 save_report

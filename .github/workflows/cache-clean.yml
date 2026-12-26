@@ -1,19 +1,9 @@
 name: ZWRT Cache Clean
 
-# =========================================================
-# 缓存清理 —— 对应 OpenWRT-CI 的 Cache-Clean.yml（ZWRT 版：prefix 与 workflow 默认值已按 ZWRT 命名）
-# 上游每周把缓存全删光（他们每天定时编译）；本仓库是手动编译，全删的代价
-# 太大（下次冷编 1~2 小时），所以把「删什么」做成显式选项：
-# rollover 每个前缀只留最新一代（默认，可定时跑）
-# backup 只清 Release 备份里的旧代
-# prefix 只删指定前缀下的全部条目
-# all 全删，连 Release 备份一起删（慎用）
-# runs   只清 Actions 构建历史，不动缓存、不动 Release 备份（可指定工作流 / 保留次数）
-# ★ dl 也参与 rollover 且只留最新一代：它只增不减，新一轮必是上一轮的超集，
-# 留旧的只会白占 10GB 配额、把工具链缓存挤出去。
-# ★ runs 模式删的是「运行记录」，会连带删掉该次运行的日志和 artifacts；
-#   它不会释放 Actions 缓存配额（缓存由 rollover/prefix/all 管），两码事。
-# =========================================================
+# 缓存清理 —— 对应 OpenWRT-CI 的 Cache-Clean.yml；本仓库手动编译，不学上游全删，把「删什么」做成 mode 选项：
+#   rollover 每前缀只留最新一代（默认，可定时） · backup 只清 Release 备份旧代 · prefix 删指定前缀
+#   all 全删（含 Release 备份） · runs 只清 Actions 运行历史（不动缓存 / Release 备份）
+# ★ dl 也参与 rollover 且只留最新一周（只增不减，旧周是子集）；runs 删的是运行记录，不释放缓存配额。
 
 on:
   workflow_dispatch:
@@ -47,8 +37,7 @@ on:
         default: 'false'
         type: boolean
   schedule:
-    # 每周一 04:20（UTC）做一次轮换；只删旧代，不会让缓存归零
-    # 定时任务不带 inputs，MODE 兜底为 rollover，因此 runs 模式只能手动触发
+    # 每周一 04:20（UTC）轮换一次；定时不带 inputs → MODE 默认 rollover（runs 只能手动触发）
     - cron: '20 4 * * 1'
 
 permissions:
@@ -110,8 +99,7 @@ jobs:
                   && echo " ✅ $key" || echo " ⚠️ $key"
               done
 
-              # 「全删」也必须把 Release 备份清掉，否则下次构建会从备份
-              # 原样恢复回来 —— 用户以为清了，其实没清。
+              # 「全删」必须连 Release 备份一起清，否则下次构建会从备份原样恢复
               echo "=== 模式 all：同时删除 Release 备份 $CACHE_RELEASE ==="
               if gh release view "$CACHE_RELEASE" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
                 gh release delete "$CACHE_RELEASE" -R "$GITHUB_REPOSITORY" -y --cleanup-tag \
@@ -129,8 +117,7 @@ jobs:
                 echo "（release $CACHE_RELEASE 不存在）"; exit 0
               fi
 
-              # 资产名形如 zwrt-<源>-<分支>-zx279133-<sha40>.tzst，
-              # 去掉末尾提交号即为「前缀」，同前缀只留 createdAt 最新那个
+              # 资产名 zwrt-<源>-<分支>-zx279133-<sha40>.tzst，去掉提交号即前缀，同前缀只留 createdAt 最新
               LAST=""
               gh release view "$CACHE_RELEASE" -R "$GITHUB_REPOSITORY" \
                 --json assets -q '.assets[] | "\(.createdAt) \(.name)"' |
@@ -191,8 +178,7 @@ jobs:
                   continue
                 fi
 
-                # GitHub 只允许删除「已完成」或「超过两周」的运行；
-                # 进行中/排队的默认跳过，勾了 cancel_running 才强制取消后再删。
+                # GitHub 只允许删「已完成」或「超过两周」的运行；其余默认跳过（cancel_running 才强制取消后删）
                 if [ "$status" != "completed" ]; then
                   if [ "$CANCEL_RUNNING" != "true" ]; then
                     echo " ⏭ $id ${created:0:16} $status 未完成，跳过（cancel_running=true 可处理）"
@@ -244,12 +230,8 @@ jobs:
               gh cache list -R "$GITHUB_REPOSITORY" --limit 200 \
                 --json id,key,createdAt > all.json
 
-              # 「代」的划分见 scripts/cache-roll.jq 头部注释：
-              # 工具链缓存去掉末尾 40 位提交号、dl 缓存去掉末尾 6 位周号，
-              # 每组只保留 createdAt 最新的那个，其余全部删除。
-              # ⚠ jq 程序放在 scripts/cache-roll.jq：写在这个 run 块里做不了 ——
-              # heredoc 的结束标记必须顶格，而 YAML 的 block scalar 要求
-              # 所有行都带缩进，两者直接冲突（解析直接报 could not find ':'）。
+              # 「代」的划分见 scripts/cache-roll.jq：去 40 位提交号 / 去 6 位周号，每组只留最新的
+              # ⚠ jq 程序单独放 .jq 文件：heredoc 结束标记要顶格，与 YAML block scalar 的缩进冲突
               jq -r -f "$GITHUB_WORKSPACE/scripts/cache-roll.jq" all.json > del.tsv
 
               if [ ! -s del.tsv ]; then

@@ -1,14 +1,8 @@
 #!/usr/bin/env bash
-# =============================================================
-# prepare-build-host.sh —— 用 runner 预装的工具替代从源码编译
-#   思路不是「让缓存更快」，而是「让需要编译的东西更少」：
-#     1. Go     external bootstrap，跳过五段自举   省 40~70 分钟
-#     2. BPF    用 host LLVM，不编 LLVM
-#     3. Python 关掉 host 侧 PGO
-#     4. Rust   由 prepare-rust.sh 单独处理        省 30~60 分钟
-# ★ 全部软失败：zwrt 不一定支持每个配置项，检测不到就 warning 跳过，
-#   绝不让构建死在这里。用法: bash prepare-build-host.sh <openwrt_dir>
-# =============================================================
+# prepare-build-host.sh —— 用 runner 预装的工具替代源码编译
+#   Go external bootstrap / BPF 用 host LLVM / Python 关 host PGO / ccache 长期累计
+#   ★ 全部软失败：源码树不支持某项就 warning 跳过，绝不让构建死在这里。
+#   用法: bash prepare-build-host.sh <openwrt_dir>
 
 set -uo pipefail
 
@@ -26,9 +20,7 @@ warn() { echo "::warning::$1"; echo "跳过: $1" >> "$REPORT"; }
 : > "$REPORT"
 log "===== host 工具链加速（OpenWRT-CI 思路）====="
 
-# ---------------------------------------------------------------
 # .config 行操作：先删旧值再追加，保证幂等（脚本可能被调用多次）
-# ---------------------------------------------------------------
 set_cfg() { # $1=KEY  $2=值（空表示 is not set）
   local key="$1" val="$2"
   sed -i "/^${key}=/d; /^# ${key} is not set$/d" .config
@@ -39,13 +31,7 @@ set_cfg() { # $1=KEY  $2=值（空表示 is not set）
   fi
 }
 
-# ===============================================================
-# 1. Go —— external bootstrap
-#
-#    OpenWrt 的 golang 默认从 go1.4 起五段自举（40~70 分钟）。
-#    若 feed 提供 GOLANG_EXTERNAL_BOOTSTRAP_ROOT，可直接用
-#    runner 预装的 Go 作为 bootstrap，一步跳过全部自举。
-# ===============================================================
+# 1. Go —— external bootstrap（默认 go1.4 起五段自举 40~70 分钟；feed 支持该符号就直接用 runner 的 Go）
 GO_DONE=0
 # runner 的 Go 在 /opt/hostedtoolcache/go/<ver>/x64/bin 里，默认不进 PATH
 GO_BIN=$(command -v go 2>/dev/null || true)
@@ -60,14 +46,7 @@ GO_ROOT=$([ -n "$GO_BIN" ] && "$GO_BIN" env GOROOT 2>/dev/null || true)
 if [ -z "$GO_ROOT" ] || [ ! -x "$GO_ROOT/bin/go" ]; then
   warn "Go: runner 没有可用的 go（PATH 与 toolcache 都没有），跳过 external bootstrap"
 else
-  # 能力检测：feed 的 Config.in 里必须真的有这几个符号
-  #
-  #   ⚠ 不能写死几个固定路径 —— 各版本 feed 的目录结构不一样：
-  #     feeds/packages/lang/golang/Config.in
-  #     feeds/packages/lang/golang/golang/Config.in
-  #     feeds/packages/lang/golang/golang-values/Config.in …
-  #   写死就会出现「找不到 golang 的 Config.in」而白白错过加速。
-  #   这里在整个源码树里搜任何含该符号的 Config.in。
+  # 能力检测：各版本 feed 的 Config.in 位置不同，不写死路径，全树搜含该符号的 Config.in
   GO_CFG=$(grep -rl 'GOLANG_BUILD_BOOTSTRAP' --include='Config.in' . 2>/dev/null | head -1)
 
   if [ -z "$GO_CFG" ]; then
@@ -93,12 +72,7 @@ else
 fi
 [ "$GO_DONE" = "0" ] && log "Go     : 未启用（将走源码自举）"
 
-# ===============================================================
-# 2. BPF —— 用 host LLVM
-#
-#    默认会为 BPF 单独编一份 LLVM（很慢）。
-#    CONFIG_BPF_TOOLCHAIN_HOST 让它直接用系统的。
-# ===============================================================
+# 2. BPF —— 用 CONFIG_BPF_TOOLCHAIN_HOST 直接使 host LLVM（否则要单独编一份 LLVM）
 BPF_DONE=0
 if command -v llvm-config >/dev/null 2>&1; then
   LLVM_ROOT=$(llvm-config --prefix 2>/dev/null || true)
@@ -120,12 +94,7 @@ else
 fi
 [ "$BPF_DONE" = "0" ] && log "BPF    : 未启用"
 
-# ===============================================================
-# 3. Python —— 关掉 host 侧 PGO
-#
-#    --enable-optimizations 会让 host python 跑一遍 PGO
-#    profile，纯属浪费（host python 只是构建工具）。
-# ===============================================================
+# 3. Python —— 关掉 host 侧 PGO（--enable-optimizations 对 host 构建工具纯属浪费）
 PY_DONE=0
 PY_MK=""
 for m in feeds/packages/lang/python/python3/Makefile \
@@ -146,9 +115,7 @@ else
   log "Python : 未启用（该树没有 --enable-optimizations）"
 fi
 
-# ===============================================================
 # 4. ccache —— 长期累计
-# ===============================================================
 if grep -q 'CONFIG_CCACHE' .config 2>/dev/null; then
   set_cfg CONFIG_CCACHE "y"
   log "ccache : ✅ 已启用"

@@ -1,31 +1,15 @@
 #!/usr/bin/env bash
-# =============================================================
-# ensure-rust-links.sh —— 编译前复核 / 补齐 $(CARGO) 与 $(RUSTC) 的入口
-#
-#   背景（run #457 / #458）：新 Rust 布局下 include/rust-values.mk 定义
-#     CONFIG_USE_RUST_TOOLCHAIN=y  → CARGO:=$(STAGING_DIR_HOST)/bin/cargo
-#     否则                        → CARGO:=$(STAGING_DIR)/host/bin/cargo
-#   前者是 staging_dir/host/bin，后者是 staging_dir/target-*/host/bin。
-#   缓存命中时 `Build tools & toolchain` 被跳过，tools/rust 的 Host/Install
-#   不会来补入口；prepare-rust.sh 若中途 bail（软失败 exit 0）也补不到，
-#   于是编到 Rust 包时 make 执行不存在的 $(CARGO) → Error 127，
-#   白烧 35 分钟才在 Annotations 里看到一行 command not found。
-#
-#   本脚本只做一件事：把 runner rustup 工具链（或系统 rustc）的
-#   cargo / rustc / rustdoc 软链接落到上述两种可能路径，并硬校验可执行。
-#   幂等、不联网、不依赖 prepare-rust.sh 是否走完；失败立刻带 ::error:: 退出。
-#
+# ensure-rust-links.sh —— 编译前复核 / 补齐 $(CARGO) $(RUSTC) 入口
+#   缓存命中时 tools/install 被跳过，新旧 Rust 布局的 host/bin 入口都可能缺失，编到 Rust 包才报 Error 127。
+#   把 runner rustup 的 cargo/rustc/rustdoc 软链接到 staging_dir/host/bin 与 target-*/host/bin 并硬校验。
 #   用法: bash ensure-rust-links.sh <openwrt_dir>
-# =============================================================
 
 set -uo pipefail
 
 OW="${1:-$PWD}"
 cd "$OW" || { echo "::error::无法进入 $OW"; exit 1; }
 
-# ---------------------------------------------------------------
 # 1. 定位一个真实可用的 Rust sysroot（不放过 rustup 不在 PATH 的情况）
-# ---------------------------------------------------------------
 ROOT=""
 RUSTUP=$(command -v rustup || true)
 if [ -z "$RUSTUP" ]; then
@@ -52,9 +36,7 @@ fi
 echo "Rust sysroot: $ROOT"
 echo "rustc: $("$ROOT/bin/rustc" --version 2>&1 | head -1)"
 
-# ---------------------------------------------------------------
 # 2. 两套可能路径都补齐（ln -sfn 会覆盖缓存里的悬空链接）
-# ---------------------------------------------------------------
 DIRS="$PWD/staging_dir/host/bin"
 for d in "$PWD"/staging_dir/target-*; do
   [ -d "$d" ] && DIRS="$DIRS $d/host/bin"
@@ -72,9 +54,7 @@ for d in $DIRS; do
   printf '\n'
 done
 
-# ---------------------------------------------------------------
 # 3. 硬校验：cargo/rustc 必须真的可执行，否则提前 2 秒失败
-# ---------------------------------------------------------------
 BAD=""
 for d in $DIRS; do
   for t in cargo rustc; do
@@ -85,17 +65,11 @@ if [ -n "$BAD" ]; then
   echo "::error::以下 Rust 入口仍不可执行:$BAD"
   exit 1
 fi
-# ---------------------------------------------------------------
-# 4. 顺带硬检查旧 include 残留
-#    如果有本地包 / 自定义脚本仍写着
-#      $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
-#    make 解析阶段会在十几分钟后才报
-#      No rule to make target '.../feeds/packages/lang/rust/rust-package.mk'
-#    这里 2 秒拦下来，Annotations 直接给出是哪些文件没改。
-# ---------------------------------------------------------------
+# 4. 硬检查旧 include 残留：仍写着 feeds/packages/lang/rust/rust-package.mk 的 Makefile 会让 make
+#    在解析阶段才报 No rule to make target
 OLD_RUST_MK='$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk'
 INC_SCAN=""
-# ZWRT 的本地包由 diy-part1.sh 注入到 package/zwrt-custom（老名字 package/custom 也扫）
+# 本地包在 package/zwrt-custom（老名字 package/custom 也扫）
 for d in "$PWD/package/zwrt-custom" "$PWD/package/custom" "$PWD/feeds"; do [ -d "$d" ] && INC_SCAN="$INC_SCAN $d"; done
 if [ -n "$INC_SCAN" ]; then
   STALE=$(find -L $INC_SCAN -type f \( -name Makefile -o -name '*.mk' \) \

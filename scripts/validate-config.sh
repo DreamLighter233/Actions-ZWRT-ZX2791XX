@@ -1,18 +1,8 @@
 #!/usr/bin/env bash
-# =============================================================
-# validate-config.sh —— make defconfig 之后的配置闭环校验（ZWRT 适配版）
-#
-#   与 758x 的 Validate configuration 一一对应，只是把 SoC/PON 关键包换成
-#   ZWRT 的 ZTE NPU 关键包，并保留机型 / DEVICE_PACKAGES / WiFi 分组 / 主题 /
-#   可选包 / 自检链路六类检查。硬失败只留给「编出来也是坏固件」的三种情况：
-#     1) 机型符号或 .targetinfo 里没有该 profile（分支不收录 / 名字写错）
-#     2) 关键包被 defconfig 静默剔除（feeds 不全）
-#     3) DEVICE_PACKAGES 有包没被选中（组装镜像时必然失败）
-#   其余一律 warning，方便排查但不阻断。
-#
-#   用法: bash scripts/validate-config.sh <openwrt_dir> <profile> <chip> <wifi_group> <theme> <wifi_stack> [package_config]
-#   环境变量: GITHUB_WORKSPACE（定位 configs/）, GITHUB_STEP_SUMMARY
-# =============================================================
+# validate-config.sh —— defconfig 之后的配置闭环校验
+#   硬失败（exit 1）：机型符号或 .targetinfo 缺 profile、关键包被剔除、DEVICE_PACKAGES 有包未选中；
+#   其余（WiFi 分组 / 主题 / 可选包）只 warning。
+#   用法: bash scripts/validate-config.sh <ow> <profile> <chip> <wifi_group> <theme> <wifi_stack> [package_config]
 
 set -uo pipefail
 
@@ -112,8 +102,7 @@ else
     case "$p" in -*) continue ;; esac
     p=${p%%:*}
     case "$p" in "~"*) p="${p#\~}" ;; esac
-    # 被 theme / package_config / optional_packages 显式写成 is not set 的包：
-    # 符号存在、只是有意关闭，不算「元数据陈旧导致符号缺失」。
+    # 被 theme / package_config / optional_packages 显式写成 is not set 的包是有意关闭，不算缺失
     if grep -qE "^# CONFIG_PACKAGE_${p} is not set" .config; then
       SKIP_DISABLED="$SKIP_DISABLED $p"
       continue

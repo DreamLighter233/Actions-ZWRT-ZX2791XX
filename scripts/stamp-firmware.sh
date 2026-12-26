@@ -1,15 +1,8 @@
 #!/usr/bin/env bash
-# =============================================================
 # stamp-firmware.sh —— 给 sysupgrade 主固件加构建时间戳，并同步 profiles.json / sha256sums
-#
-#   ZWRT 产物目录是 bin/targets/zte/zx279133/，主固件形如：
-#     *-squashfs-sysupgrade.bin / *-squashfs-sysupgrade.itb
-#     以及仅内存版机型（IMAGES :=）的 *-initramfs.itb
-#
-#   只动 sysupgrade 主固件；initramfs.itb / manifest / profiles.json 一律原名。
-#   时间戳格式：2026-12-26_101530(Shanghai)，无冒号（upload-artifact 拒绝 " : " 等字符）。
+#   只改 *-squashfs-sysupgrade*.bin / *.itb，initramfs.itb 等其余文件保持原名；
+#   时间戳 2026-12-26_101530(Shanghai) 无冒号（upload-artifact 拒绝 " : " 等字符）。
 #   用法: bash scripts/stamp-firmware.sh <firmware_dir>；FW_TS 写 GITHUB_ENV
-# =============================================================
 
 set -uo pipefail
 
@@ -31,7 +24,7 @@ declare -a PAIRS=()
 
 for f in *-squashfs-sysupgrade*.bin *-squashfs-sysupgrade*.itb; do
   [ -f "$f" ] || continue
-  # 幂等护栏：已经带时间戳的直接跳过，别叠加成 -TS-TS
+  # 幂等护栏：已带时间戳的直接跳过，避免叠成 -TS-TS
   case "$f" in
     *-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]*)
       ALREADY=$((ALREADY + 1)); continue ;;

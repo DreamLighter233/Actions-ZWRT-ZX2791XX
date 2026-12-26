@@ -1,21 +1,10 @@
 name: Warm Build Cache (ZWRT)
 
-# =========================================================
-# 预热「整体构建缓存」—— 与 build-zwrt.yml 共用 scripts/zwrt-cache.sh 的
-# key 算法，所以「预热出来的」和「主流程要的」永远是同一条线下的相邻代，
-# 主流程靠 restore-keys 前缀回退必定能取到。
-#
-#   一份缓存 = staging_dir/host* + staging_dir/tool* + .ccache
-#   两条通道同一份内容：actions/cache（快、7 天回收）+ Release（慢、永久），
-#   预热时两条都写，保证任一时刻两边都有东西可取。
-#
-#   ZWRT 只有一个 subtarget（zx279133），缓存前缀不含 SoC / 机型：
-#     zwrt-<源站>-<分支>-zx279133-<host_mode>
-#   所以矩阵只有 host_mode 一个维度，预热的这份缓存同分支下所有机型共用。
-#
-#   用途：① 冷启动 —— 主流程第一次不必现编工具链
-#         ② 保活 —— 定时跑一次即刷新 lastAccessedAt，避开 7 天回收
-# =========================================================
+# 预热「整体构建缓存」—— 与 build-zwrt.yml 共用 scripts/zwrt-cache.sh 的 key 算法，
+#   主流程靠 restore-keys 前缀回退必定能接到预热出来的这一代。
+#   一份缓存 = staging_dir/host* + staging_dir/tool* + .ccache；actions/cache + Release 两条通道同时写。
+#   矩阵只有 host_mode 一个维度（前缀 zwrt-<源站>-<分支>-zx279133-<host_mode>，同分支所有机型共用）。
+#   用途：冷启动（主流程不必现编工具链）；保活（刷新 lastAccessedAt，避开 7 天回收）。
 
 on:
   workflow_dispatch:
@@ -49,9 +38,8 @@ on:
           - '预编译'
           - '源码编'
           - '预编译和源码编'
-        # ⚠ 选「预编译和源码编」= 一次预热两条缓存线（HOST_MODE 进 key 前缀，
-        #   两条线互不通用）。代价：source 那条首次要 1.5~2.5 小时、
-        #   多占 1~2 GB 配额。只在你确实会在两种模式间切换时才选它。
+        # ⚠ 选「两者」= 同时预热 prebuilt + source 两条线（HOST_MODE 进前缀，互不通用）；
+        #   source 那条首次要 1.5~2.5 小时、多占 1~2 GB 配额。
       release_backup:
         description: '同时存一份到 Release 备份（与主流程同一个 release）'
         required: false
@@ -73,10 +61,8 @@ env:
   BUILD_ROOT: /workdir
   CACHE_ROOT: /workdir/openwrt
   CACHE_RELEASE: cache-backup
-  # ⚠ PREBUILT_HOST / HOST_MODE 不再写在这里：它们由 build 矩阵的
-  #   matrix.host_mode 决定（一次可以同时预热 prebuilt + source 两条线）。
-  #   HOST_MODE 会进缓存 key 前缀，所以矩阵里只放 ASCII 的
-  #   prebuilt / source，中文选项在 prepare 里就映射掉了。
+    # ⚠ HOST_MODE 由 build 矩阵的 matrix.host_mode 决定；矩阵里只放 ASCII 的 prebuilt / source，
+    #   中文选项在 prepare 里映射（中文进前缀会被 slug 成连字符串，两条线还会撞在一起）。
   RELEASE_BACKUP: ${{ github.event.inputs.release_backup == 'false' && 'false' || 'true' }}
   SOURCE: ${{ github.event.inputs.source || 'fxfall/ZWRT' }}
   REPO_URL: ${{ github.event.inputs.source == 'fork' && 'https://github.com/qwe-qaq/ZWRT' || 'https://github.com/fxfall/ZWRT' }}
@@ -102,13 +88,9 @@ jobs:
         run: |
           MODE_IN="${{ github.event.inputs.prebuilt_host }}"
           # 定时触发没有 inputs → 只跑预编译
-          # （源码编那趟 1.5~2.5 小时，不该每周自动烧）
           [ -z "$MODE_IN" ] && MODE_IN='预编译'
 
-          # 中文选项 → 矩阵用的 ASCII 标准值。
-          # HOST_MODE 会进缓存 key 前缀（scripts/zwrt-cache.sh），
-          # 中文经 slug() 会被 tr 转成一串连字符，两条线还会撞在一起，
-          # 所以必须在进矩阵之前映射干净。
+          # 中文选项 → 矩阵用的 ASCII 值（HOST_MODE 会进缓存前缀，必须在进矩阵前映射干净）
           case "$MODE_IN" in
             '源码编')          HM='["source"]' ;;
             '预编译和源码编')  HM='["prebuilt","source"]' ;;
@@ -123,8 +105,7 @@ jobs:
               ;;
           esac
 
-          # ZWRT 只有 zx279133 一个 subtarget（由 workflow env 固定），
-          # 矩阵只剩 host_mode 一个维度：预编译和源码编 = 2 个 job
+          # 矩阵只有 host_mode 一个维度：预编译 / 源码编 = 2 个 job
           echo "matrix={\"host_mode\":$HM}" >> "$GITHUB_OUTPUT"
           echo "host 模式: $HM"
 
@@ -137,8 +118,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
     env:
-      # 由矩阵决定，一次运行可以同时跑 prebuilt 和 source 两条缓存线。
-      # job 级 env 优先级高于 workflow 级，所以不必再在顶层重复声明。
+      # job 级 env 优先级高于 workflow 级，不必在顶层重复声明
       HOST_MODE: ${{ matrix.host_mode }}
       PREBUILT_HOST: ${{ matrix.host_mode == 'prebuilt' && 'true' || 'false' }}
 
@@ -148,10 +128,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # =========================================================
-      # 环境初始化 —— 与主流程保持同一套依赖，避免「主流程能编、
-      # 预热编不出来」这种只在一边复现的怪问题
-      # =========================================================
+      # 环境初始化 —— 依赖与主流程一致（否则会出现「主流程能编、预热编不出」）
       - name: Free disk space & init build environment
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -206,9 +183,7 @@ jobs:
           mkdir -p .ccache
           echo "commit: $(git rev-parse --short HEAD)"
 
-      # =========================================================
       # key / 恢复 / 恢复后处理：与主流程逐字同源
-      # =========================================================
       - name: Compute cache key
         id: cache-key
         run: |
@@ -300,11 +275,8 @@ jobs:
           chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH"
           "$GITHUB_WORKSPACE/$DIY_P1_SH"
 
-      # =========================================================
-      # 用「目标平台 + 一个真实存在的机型」构成合法 .config —— 缓存与机型无关，
-      # 预热只需要一份能通过 defconfig 的配置（ZWRT 没有 configs/<soc>.config 这类
-      # 通用配置，按 profiles.txt 顺序找源码树里第一个存在的板级目录即可）。
-      # =========================================================
+      # 用「目标平台 + 源码树里第一个存在的机型」构成合法 .config
+      # （缓存与机型无关，预热只需要一份能通过 defconfig 的配置）
       - name: Load configuration
         run: |
           cd "$CACHE_ROOT"
@@ -348,16 +320,13 @@ jobs:
       - name: Re-run defconfig
         run: |
           cd "$CACHE_ROOT"
-          # 同 build-zwrt.yml：不要用 `make defconfig 2>&1 | tail -5`
-          # （管道会把失败吞成 0）。脚本内部失败即 exit 1。
+          # 不要 `make defconfig 2>&1 | tail -5`（管道把失败吞成 0）；defconfig.sh 失败即 exit 1
           S="$GITHUB_WORKSPACE/scripts/defconfig.sh"
           [ -f "$S" ] || { echo "::error::缺 $S"; exit 1; }
           dos2unix "$S" 2>/dev/null || true
           bash "$S" "$CACHE_ROOT"
 
-          # prepare-build-host.sh 的注入项在 defconfig 后是否还活着：
-          # 被冲掉就等于那几招全白做，只剩「跑过了但没生效」。
-          # source 模式本来就不该有这两个符号，所以只在 prebuilt 下检查。
+          # 复核 prepare-build-host.sh 的注入项在 defconfig 后是否还活着（仅 prebuilt 模式检查）
           if [ "${PREBUILT_HOST:-true}" = "true" ]; then
             for k in GOLANG_EXTERNAL_BOOTSTRAP_ROOT BPF_TOOLCHAIN_HOST; do
               if grep -q "^CONFIG_${k}=" .config; then
@@ -368,9 +337,7 @@ jobs:
             done
           fi
 
-      # =========================================================
-      # 只有真没命中才编；命中（含前缀回退命中）就整段跳过
-      # =========================================================
+      # 只有真没命中才编；命中（含前缀回退）就整段跳过
       - name: Download toolchain sources
         if: >-
           env.IGNORE_CACHE == 'true'
@@ -398,17 +365,11 @@ jobs:
             echo "::error::tools 编译失败"; exit 1; }
           make toolchain/install -j"$(nproc)" || make toolchain/install -j1 V=s || {
             echo "::error::toolchain 编译失败"; exit 1; }
-          # 只写 tmp/.build；别 touch tools/stamp-compile（那是 make 变量不是文件，
-          # 造空文件会被 timestamp.pl 当成源码更新，下一轮白重编）
+          # 只写 tmp/.build；别 touch tools/stamp-compile（make 变量不是文件，造空文件会让下一轮白重编）
           mkdir -p tmp && echo 1 > tmp/.build
 
-      # =========================================================
-      # source 模式：把 golang / rust 也从源码编出来
-      #
-      #   它们不是 tools，`make tools/install` 不含它们；不在这里编，
-      #   预热出来的缓存就是「半份」—— 主流程还得自己扛 1.5 小时。
-      #   编完紧跟下面的 Save，于是这一趟就把 host 侧全齐了。
-      # =========================================================
+      # source 模式：把 golang / rust 也从源码编出来（它们不是 tools，make tools/install 不含它们；
+      # 不编的话预热出来的缓存只是「半份」）
       - name: Build host go/rust from source
         id: host-src
         if: >-
@@ -436,9 +397,8 @@ jobs:
             fi
           done
 
-          # ★ 预热完立刻冻结 build_dir 的 host 戳（source 模式专用，见 zwrt-cache.sh）。
-          #   不冻结的话，这个缓存虽然含 go/rust 二进制，但下一轮 make 看不到
-          #   built 戳，仍会把两个都自举一遍 —— 预热就白预热了。
+          # ★ 预热完立刻冻结 build_dir 的 host 戳（source 模式专用，见 zwrt-cache.sh）：
+          #   不冻结的话下一轮 make 看不到 built 戳，仍会把 go/rust 再自举一遍
           bash "$GITHUB_WORKSPACE/scripts/zwrt-cache.sh" freeze "$CACHE_ROOT" || true
 
       - name: Save build cache
@@ -512,8 +472,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v5
         with:
-          # ⚠ 名字里必须带 host_mode：矩阵有 prebuilt / source 两条线，
-          #   只带 run_attempt 会让两个 job 传同名 artifact 而互相冲突。
+          # ⚠ 名字里必须带 host_mode：两条线并行，否则两个 job 传同名 artifact 冲突
           name: warm-cache-${{ matrix.host_mode }}-${{ github.run_attempt }}
           path: ${{ github.workspace }}/build-reports/
           retention-days: 7
@@ -530,17 +489,13 @@ jobs:
             echo "- 编译工具链: ${{ steps.toolchain.outcome }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # 与主流程同一个轮换动作，预热跑完也顺手清一次
-  #
-  #   ⚠ 单独成 job，不能并进 build：actions/cache/save 是收尾动作，
-  #     紧跟着查有时还查不到新 key —— 会误判「没有当前代」而把唯一一份删了。
+    # 预热跑完顺手轮换一次（与主流程同样的动作）
+    # ⚠ 单独成 job：actions/cache/save 异步收尾，紧跟着查可能查不到新 key 而误删唯一一份。
   cache-rollover:
     name: Roll build cache (${{ matrix.host_mode }})
     needs: [prepare, build]
-    # ⚠ 不用 needs.build.result == 'success'：矩阵有两条线，
-    #   只要 source 那条线超时，聚合结果就不是 success，prebuilt 那条已经
-    #   存好的新代就永远轮换不掉。脚本内部本来就有保护 —— 没给 KEY 时保留
-    #   「创建时间最新」的一代，当前代还没落库时直接跳过本轮，不会误删。
+    # ⚠ 不用 needs.build.result == 'success'：矩阵任一条线超时聚合就不是 success，另一条已存好的新代
+    #   就永远轮换不掉；脚本对没 KEY 的情况保留「创建时间最新」的一代。
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     strategy:
@@ -551,8 +506,7 @@ jobs:
       cancel-in-progress: false
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      # HOST_MODE 进前缀，必须与 build 的矩阵值一致；
-      # 漏了它就会去清另一条线的缓存（甚至算出 prebuilt 的前缀去删 source 的）
+      # HOST_MODE 进前缀，必须与 build 的矩阵值一致（否则会去清另一条线的缓存）
       HOST_MODE: ${{ matrix.host_mode }}
     steps:
       - name: Checkout
