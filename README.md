@@ -46,26 +46,6 @@ diy-part2.sh              时区定制（config_generate 默认值 + uci-default
 4. 日常维护：`cache-keepalive`（每 3 天自动，保活 actions/cache）、`cache-clean`（每周一自动 rollover，或手动选择模式）。
 
 
-## 单机型输入（build-zwrt.yml）
-
-| 输入 | 默认 | 说明 |
-| --- | --- | --- |
-| `source` | `fxfall/ZWRT` | `fork` = qwe-qaq/ZWRT（独有 `skyworth_sk-d849l` 等板级） |
-| `branch` | `next` | 与所选源码仓库一致；fork 可用 `feat/sk-d849l` |
-| `profile` | `zte_g7615av5` | 37 个机型，见下表；必须登记在 `configs/chip-map.txt` |
-| `chip` | `auto` | `auto` / `zx279133` / `zx279132`；与机型不符直接报错 |
-| `extra_config` | 空 | 自定义 diffconfig 路径，优先于自动套用 |
-| `auto_extra_config` | `auto` | `off` = 纯上游配置（带 WiFi 机型仍会强制补齐 `WIFI_FORCE` 无线符号） |
-| `theme` | `argon` | `argon` / `design` / `aerowrt` / `bootstrap` / `none` |
-| `package_config` | `configs/optional-packages.config` | `none` = 不追加 |
-| `optional_packages` | 空 | `pkg` 开启、`-pkg` 关闭，白名单见 `configs/optional-packages.txt` |
-| `scope` | `firmware` | `toolchain-only` 只编工具链并写缓存 |
-| `ignore_cache` / `release_backup` / `prebuilt_host` | `false` / `true` / `true` | 同 758x 语义 |
-| `fw_author` | `qwe` | 只写进 Release 说明，不改 `VERSION_NUMBER` |
-| `upload_release` / `fw_ts_name` / `ssh` | `true` / `true` / `false` | 同 758x 语义 |
-
-批量工作流（`Build-ZWRT-all.yml`）的输入与上表一致，只是把 `profile` / `chip` 换成
-`profiles`（默认 `all`）、`max_parallel`（默认 3）、`prune_release`（默认 `true`）。
 
 ## 配置体系
 
@@ -151,12 +131,3 @@ diy-part2.sh              时区定制（config_generate 默认值 + uci-default
   仅产出 `initramfs.itb` 的机型（`IMAGES :=` 为空）不会改名，只输出 warning。
 - 单机型：artifact `OpenWrt_firmware_zwrt-zx279133-<profile>-<host_mode>_<时间>`，Release tag `zwrt-zx279133-<profile>-<host_mode>-<分支>`（滚动更新，保留最近 10 个 tag）。
 - 批量：每个机型一个 ZIP（内含完整固件目录）+ 平铺的 `*sysupgrade*`，聚合到 tag `zwrt-batch-<分支>`；`OpenWrt_firmware_ALL_<run_id>` 为总 artifact；`prune_release=true` 时发布前清理非白名单历史资产。
-
-## 迁移注意
-
-1. **缓存前缀随输入变化**：`Build-ZWRT-all.yml`、`build-zwrt.yml`、`warm-cache.yml` 三处的
-   `source` / `branch` / `prebuilt_host` 必须一致。`prebuilt_host=true → HOST_MODE=prebuilt`，`false → source`，两条线缓存互不通用，这是故意的。
-2. **`skyworth_sk-d849l`**：用 `source=fork` + `branch=feat/sk-d849l`；在 upstream 上编会停在 `Validate configuration`（机型不存在）。
-3. **`zte_zxslc-sr7420`** 需要外部 `SR7420_UBOOT_BIN` / `SR7420_HEADER_BIN` 才会产出 sysupgrade，CI 环境没有这两个文件，因此该机型通常只有 initramfs，属预期。
-4. **`cache-clean` 的 `prefix` 模式**：参数示例 `zwrt-fxfall-ZWRT-next-zx279133-prebuilt`（不含提交号，`gh cache list --key` 按前缀匹配）。
-5. **没有 `Apply device profile` 步骤**：ZWRT 不走「外部配置裁剪」，不要把 `CONFIG_TARGET_DEVICE_*` 之类写回 `.config`，否则会覆盖机型自带的 `DEVICE_PACKAGES`。
