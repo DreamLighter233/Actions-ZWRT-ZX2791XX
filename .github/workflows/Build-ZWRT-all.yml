@@ -590,10 +590,11 @@ jobs:
           }
 
           # 附加 diffconfig：显式指定 > 按 WiFi 分组自动套用 > 不追加；wifi7 按无线栈选配置
-          FORCE_CFG="configs/extra-${WIFI_GROUP}.config"
-          if [ "$WIFI_GROUP" = 'wifi7' ] && [ "$WIFI_STACK" = 'mt7996e' ]; then
-            FORCE_CFG="configs/extra-wifi7-mt7996.config"
-          fi
+          case "${WIFI_GROUP}/${WIFI_STACK}" in
+            wifi7/ath12k)  FORCE_CFG="configs/extra-wifi7-ath12k.config" ;;
+            wifi7/mt7996e) FORCE_CFG="configs/extra-wifi7-mt7996.config" ;;
+            *)             FORCE_CFG="configs/extra-${WIFI_GROUP}.config" ;;
+          esac
           CFG="$EXTRA_CONFIG"
           if [ -z "$CFG" ] && [ "$AUTO_EXTRA_CONFIG" = 'auto' ]; then
             CFG="$FORCE_CFG"

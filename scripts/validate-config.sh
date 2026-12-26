@@ -181,7 +181,7 @@ if [ -n "$WIFI_GROUP" ]; then
       HIT="$(list_hit "$MT76 $ATH12K $MT7996 $COMMON")"
       if [ -n "$HIT" ]; then
         echo "::warning::不带 WiFi 机型的 .config 里出现了无线包:$HIT"
-        echo "::warning::多半是用错了 extra-wifi6/wifi7.config 或误勾选；这些包会被 defconfig 剔除或徒增镜像体积"
+        echo "::warning::多半是用错了 extra-wifi6 / extra-wifi7-*.config 或误勾选；这些包会被 defconfig 剔除或徒增镜像体积"
       else
         echo "✅ 不带 WiFi 机型未引入无线包"
       fi
