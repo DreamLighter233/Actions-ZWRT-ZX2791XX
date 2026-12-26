@@ -45,7 +45,7 @@ jobs:
                  | "\(.createdAt)\t\(.sizeInBytes/1048576|floor)MB\t\(.key)"' all.json \
             | sort -r
 
-          # 同族判定与 scripts/cache-roll.jq 一致：剥 -early → 剥 40 位提交号 → 剥 6 位周号；
+          # 同族判定与 scripts/cache-roll.jq 一致：剥 -early → 剥 40 位工具链指纹 → 剥 6 位周号；
           # 每族只取一条去恢复（dl 互为超集，不必全下），优先不带 -early 的正式 key（-early 只有 tools/toolchain）。
           KEYS=$(jq -r '
             [ .[] | select(.key | startswith("zwrt-")) ]

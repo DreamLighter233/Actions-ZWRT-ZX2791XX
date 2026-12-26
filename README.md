@@ -49,7 +49,7 @@
 - `.config` 只写 3 行最小配置：`CONFIG_TARGET_zte=y`、`CONFIG_TARGET_zte_zx279133=y`、`CONFIG_TARGET_zte_zx279133_DEVICE_<profile>=y`；`extra-*.config`、`optional-packages.config`、`theme`、`optional_packages` 随后补齐，`make defconfig` 只展开一次。
 - `diy-part1.sh` 把 `packages/<包名>/` 注入 `package/zwrt-custom/` 并重建包索引；`diy-part2.sh` 将默认时区改为 `CST-8` / `Asia/Shanghai`。
 - `validate-config.sh` 在 defconfig 后硬校验：机型符号与 `tmp/.targetinfo`、ZTE 关键包、`DEVICE_PACKAGES` 闭环、WiFi 分组、主题、可选包。
-- 缓存前缀 `zwrt-<源>-<分支>-zx279133-<prebuilt|source>`，同源同分支所有机型共用；key 以 40 位上游提交号结尾，工具链编完先存 `-early`；只缓存 `.ccache` + `staging_dir/host*` + `tool*`，`dl` 源码包按周单独缓存。
+- 缓存前缀 `zwrt-<源>-<分支>-zx279133-<prebuilt|source>`，同源同分支所有机型共用；key 结尾是 40 位工具链指纹（`tools/`、`toolchain/`、`include/`、`scripts/`、`rules.mk`、`Makefile`、`feeds.conf.default` 的 git 树哈希），与上游提交解耦——上游只改 `target/`、`package/` 时不换 key，直接复用工具链缓存；工具链编完先存 `-early`；只缓存 `.ccache` + `staging_dir/host*` + `tool*`，`dl` 源码包按周单独缓存。
 - Release `cache-backup` 下的 `.tzst`（≤ 2 GiB）兜底，`actions/cache` 过期后仍可恢复。
 - 产物在 `bin/targets/zte/zx279133/`：`*-initramfs.itb`、部分机型 `*-squashfs-sysupgrade.bin`、`profiles.json`、`sha256sums` 等；仅出 initramfs 的机型（`IMAGES :=` 为空）只进批量 ZIP，不平铺。
 

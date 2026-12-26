@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # zwrt-cache.sh —— ZWRT 整体构建缓存助手（移植自 VIKINGYFY/OpenWRT-CI / 758x 的 pwrt-cache.sh）
 #   缓存对象：staging_dir/host*、staging_dir/tool*、.ccache（不含 target-*）。
-#   key = 前缀 + 上游提交号；前缀 = zwrt-<源站>-<分支>-<subtarget>-<HOST_MODE>，靠 restore-keys 前缀回退恢复。
+#   key = 前缀 + 工具链指纹（tools/ toolchain/ include/ scripts/ rules.mk Makefile feeds.conf.default 的 git 树哈希）；
+#   与上游 HEAD 解耦：上游只改 target/、package/ 时 key 不变，工具链缓存仍精确命中；前缀用于 restore-keys 回退。
 #   恢复后必须 prepare（刷新非 target 戳 + 写 tmp/.build），否则 make 不认账会全量重编。
 #   子命令: key <dir> | prefix | prepare <dir> | rollover | pack <ow> <out> | unpack <ow> <in> | status <dir>
 #   环境变量: SOURCE / REPO_BRANCH / SUBTARGET / HOST_MODE 参与前缀；REPORT_DIR 默认 /tmp
@@ -47,28 +48,53 @@ cmd_prefix() {
   echo "前缀: $prefix"
 }
 
-# key —— 前缀 + 上游提交号；⚠ 不把 .config / configs / diy 脚本算进 key（只影响 target 侧，算进去就永不全量复用）
+# 工具链指纹 —— 只取决定 tools / toolchain 产物的目录与文件，对 HEAD 上各对象的哈希再取 sha1。
+# ⚠ 与上游提交号脱钩：上游天天改 target/、package/ 也不会换 key；改这些路径才会换（旧代由轮换清理）。
+toolchain_fingerprint() {
+  local p tree h="" found=0
+  for p in tools toolchain include scripts rules.mk Makefile feeds.conf.default; do
+    if tree=$(git rev-parse "HEAD:$p" 2>/dev/null); then
+      found=$((found + 1))
+    else
+      tree="missing"
+    fi
+    h="${h}${p}:${tree}"$'\n'
+  done
+  # 一个都取不到（不是 git 仓库 / 无 HEAD）就别编常量哈希，让上层退回 unknown
+  [ "$found" -gt 0 ] || { echo unknown; return 0; }
+  if command -v sha1sum >/dev/null 2>&1; then
+    printf '%s' "$h" | sha1sum | awk '{print $1}'
+  else
+    printf '%s' "$h" | openssl dgst -sha1 -r | awk '{print $1}'
+  fi
+}
+
+# key —— 前缀 + 工具链指纹；⚠ 不把 .config / configs / diy 脚本算进 key（只影响 target 侧，算进去就永不全量复用）
 cmd_key() {
   cd "$OW" || { echo "::error::无法进入 $OW"; exit 1; }
 
-  local commit prefix key
+  local commit tc_hash prefix key
   commit=$(git rev-parse HEAD 2>/dev/null) || commit=unknown
+  tc_hash=$(toolchain_fingerprint 2>/dev/null) || tc_hash=""
+  [ -n "$tc_hash" ] || { echo "::warning::工具链指纹计算失败，退回 unknown"; tc_hash=unknown; }
   prefix=$(cache_prefix)
-  key="${prefix}-${commit}"
+  key="${prefix}-${tc_hash}"
 
   out "commit=$commit"
+  out "toolchain_hash=$tc_hash"
   out "prefix=$prefix"
   out "key=$key"
   env_out "CACHE_PREFIX=$prefix"
   env_out "CACHE_KEY=$key"
 
   echo "========================================"
-  echo "源站    : ${SOURCE:-?}"
-  echo "分支    : ${REPO_BRANCH:-?}"
-  echo "Subtarget: ${SUBTARGET:-zx279133}"
-  echo "提交    : $commit"
-  echo "前缀    : $prefix"
-  echo "本次 key: $key"
+  echo "源站      : ${SOURCE:-?}"
+  echo "分支      : ${REPO_BRANCH:-?}"
+  echo "Subtarget : ${SUBTARGET:-zx279133}"
+  echo "提交      : $commit"
+  echo "工具链指纹: $tc_hash（tools/ toolchain/ include/ scripts/ rules.mk Makefile feeds.conf.default）"
+  echo "前缀      : $prefix"
+  echo "本次 key  : $key"
   echo "========================================"
 }
 
@@ -151,8 +177,8 @@ cmd_prepare() {
   done <<< "$(find staging_dir -type d -name stamp -not -path '*target*' 2>/dev/null)"
 
   # ⚠ 绝不 touch tools/stamp-compile / toolchain/stamp-compile：它们是 make 变量，在源码树造同名
-  #   文件会被 timestamp.pl 判成源码变了，每轮重编（+13 分钟）。只有精确命中（CACHE_EXACT）才
-  #   保留戳；前缀回退 / Release 恢复都删戳迫使重编。
+  #   文件会被 timestamp.pl 判成源码变了，每轮重编（+13 分钟）。只有精确命中（CACHE_EXACT：工具链指纹一致）
+  #   才保留戳；前缀回退 / Release 恢复都删戳迫使重编。
   if [ "${CACHE_EXACT:-false}" = "true" ]; then
     echo "精确命中：保留 tools / toolchain 的 compile 戳，world 会跳过这两步"
   else
@@ -250,7 +276,7 @@ cmd_rollover() {
   command -v gh >/dev/null 2>&1 || { echo "::warning::无 gh，跳过轮换"; exit 0; }
 
   # 未给 KEY（warm-cache 轮换 job）：保留创建时间最新的一代；
-  # ⚠ 优先非 -early（只有 tools/toolchain；同提交重跑时反而更新），没有正式 key 才留 -early。
+  # ⚠ 优先非 -early（只有 tools/toolchain；同指纹重跑时反而更新），没有正式 key 才留 -early。
   if [ -z "$key" ]; then
     key=$(gh cache list -R "$repo" --key "${prefix}-" --limit 100 \
             --json key,createdAt \
@@ -392,6 +418,7 @@ cmd_status() {
     echo ""
     echo "=== 提交 ==="
     git rev-parse HEAD 2>/dev/null || echo "（非 git 仓库）"
+    echo "工具链指纹: $(toolchain_fingerprint 2>/dev/null || echo unknown)"
   } | tee "$dir/zwrt-cache.txt"
 }
 

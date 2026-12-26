@@ -416,7 +416,8 @@ jobs:
           # 先建空目录：actions/cache 遇到不存在的 path 会跳过该条目
           mkdir -p .ccache
 
-      # 缓存 key = zwrt-<源站>-<分支>-zx279133-<主机模式>-<上游提交号>；机型不进前缀，同分支所有机型共用
+      # 缓存 key = 前缀 + 工具链指纹（tools/toolchain/include/scripts/rules.mk/Makefile/feeds.conf.default）；
+      # 上游只改 target/、package/ 时 key 不变，工具链缓存照常精确命中；机型不进前缀，同分支所有机型共用
       - name: Compute cache key
         id: cache-key
         run: |
@@ -429,14 +430,16 @@ jobs:
           # dl key 统一 slug：SOURCE 带 `/`，写法不一致会让按前缀批量清理漏掉
           echo "SOURCE_SLUG=$(printf '%s' "${SOURCE:-unknown}" | tr -c 'A-Za-z0-9._-' '-')" >> "$GITHUB_ENV"
 
-      # 恢复构建缓存：restore-keys 用前缀+'-' 回退；⚠ 只缓存 host*/tool*，不缓存 target-*
+      # 恢复构建缓存：先试同指纹的 -early，再按前缀回退（工具链指纹变了才回退到旧代）；⚠ 只缓存 host*/tool*，不缓存 target-*
       - name: Restore build cache
         id: cache-restore
         if: env.IGNORE_CACHE != 'true'
         uses: actions/cache/restore@v5
         with:
           key: ${{ steps.cache-key.outputs.key }}
-          restore-keys: ${{ steps.cache-key.outputs.prefix }}-
+          restore-keys: |
+            ${{ steps.cache-key.outputs.key }}-early
+            ${{ steps.cache-key.outputs.prefix }}-
           path: |
             ${{ env.CACHE_ROOT }}/.ccache
             ${{ env.CACHE_ROOT }}/staging_dir/host*
@@ -485,7 +488,7 @@ jobs:
           if bash "$GITHUB_WORKSPACE/scripts/zwrt-cache.sh" unpack "$CACHE_ROOT" "./$ASSET"; then
             rm -f "./$ASSET"
             echo "restored=true" >> "$GITHUB_OUTPUT"
-            # 资产名去掉 .tzst 等于本次 key，才算「这份缓存就是当前提交编的」
+            # 资产名去掉 .tzst 等于本次 key，才算「这份缓存就是当前工具链指纹编的」
             echo "restored_key=${ASSET%.tzst}" >> "$GITHUB_OUTPUT"
             echo "✅ 已从 Release 备份恢复: $ASSET"
           else
@@ -502,8 +505,8 @@ jobs:
               || steps.release-restore.outputs.restored == 'true')
         env:
           RESTORED_FROM: ${{ steps.cache-restore.outputs.cache-matched-key || format('Release:{0}', steps.release-restore.outputs.restored_key) }}
-          # 精确命中 = 缓存就是这个提交编的；前缀回退 / 旧代都不算，必须重编
-          CACHE_EXACT: ${{ (steps.cache-restore.outputs.cache-hit == 'true' || (steps.release-restore.outputs.restored_key != '' && steps.release-restore.outputs.restored_key == steps.cache-key.outputs.key)) && 'true' || 'false' }}
+          # 精确命中 = 当前工具链指纹的缓存（正式 key 或同指纹的 -early，戳都可用）；回退到旧指纹 / Release 旧代则删戳重编
+          CACHE_EXACT: ${{ (steps.cache-restore.outputs.cache-hit == 'true' || steps.cache-restore.outputs.cache-matched-key == format('{0}-early', steps.cache-key.outputs.key) || (steps.release-restore.outputs.restored_key != '' && steps.release-restore.outputs.restored_key == steps.cache-key.outputs.key)) && 'true' || 'false' }}
         run: |
           cd "$CACHE_ROOT"
           echo "来源: $RESTORED_FROM"
@@ -890,13 +893,15 @@ jobs:
           if [ "${IGNORE_CACHE}" = "true" ]; then
             DECISION="ignore_cache=true，按要求跳过恢复、强制重编"
           elif [ -n "$MATCHED" ] && [ "$HIT" = "true" ]; then
-            DECISION="actions/cache 精确命中，工具链一步没编"
+            DECISION="actions/cache 精确命中当前工具链指纹，工具链一步没编"
+          elif [ -n "$MATCHED" ] && [ "$MATCHED" = "${KEY}-early" ]; then
+            DECISION="actions/cache 命中当前工具链指纹的 -early（上次只存了工具链），工具链一步没编；本次补齐正式代"
           elif [ -n "$MATCHED" ]; then
-            DECISION="actions/cache 前缀回退命中上一代，工具链没编；本次存新一代"
+            DECISION="actions/cache 前缀回退到旧工具链指纹，本轮会重编工具链；本次存新一代"
           elif [ "$REL" = "true" ] && [ "$RELKEY" = "$KEY" ]; then
-            DECISION="从 Release 备份恢复，且就是当前提交那一份 —— tools/toolchain 一步没编；但 host go/rust 与 build_dir 戳本轮仍会产出，结束时会存回去"
+            DECISION="从 Release 备份恢复当前工具链指纹那一份 —— tools/toolchain 一步没编；但 host go/rust 与 build_dir 戳本轮仍会产出，结束时会存回去"
           elif [ "$REL" = "true" ]; then
-            DECISION="从 Release 备份恢复的是旧代，工具链需补编；本次回填快通道"
+            DECISION="从 Release 备份恢复的是旧工具链指纹，工具链需补编；本次回填快通道"
           else
             DECISION="两条通道都没有，冷编译（本次会同时存两处）"
           fi

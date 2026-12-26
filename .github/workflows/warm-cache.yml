@@ -2,6 +2,8 @@ name: Warm Build Cache (ZWRT)
 
 # 预热「整体构建缓存」—— 与 build-zwrt.yml 共用 scripts/zwrt-cache.sh 的 key 算法，
 #   主流程靠 restore-keys 前缀回退必定能接到预热出来的这一代。
+#   key = 前缀 + 工具链指纹（tools/toolchain/include/scripts/rules.mk/Makefile/feeds.conf.default 的 git 树哈希），
+#   与上游 HEAD 解耦：上游只改 target/、package/ 时同一份缓存继续精确命中。
 #   一份缓存 = staging_dir/host* + staging_dir/tool* + .ccache；actions/cache + Release 两条通道同时写。
 #   矩阵只有 host_mode 一个维度（前缀 zwrt-<源站>-<分支>-zx279133-<host_mode>，同分支所有机型共用）。
 #   用途：冷启动（主流程不必现编工具链）；保活（刷新 lastAccessedAt，避开 7 天回收）。
@@ -22,7 +24,7 @@ on:
         required: true
         default: 'next'
       force:
-        description: '忽略已有缓存，强制重编（会覆盖同一提交号那代）'
+        description: '忽略已有缓存，强制重编（会覆盖同一工具链指纹那代）'
         required: false
         default: 'false'
         type: choice
@@ -199,7 +201,9 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           key: ${{ steps.cache-key.outputs.key }}
-          restore-keys: ${{ steps.cache-key.outputs.prefix }}-
+          restore-keys: |
+            ${{ steps.cache-key.outputs.key }}-early
+            ${{ steps.cache-key.outputs.prefix }}-
           path: |
             ${{ env.CACHE_ROOT }}/.ccache
             ${{ env.CACHE_ROOT }}/staging_dir/host*
@@ -255,7 +259,8 @@ jobs:
               || steps.release-restore.outputs.restored == 'true')
         env:
           RESTORED_FROM: ${{ steps.cache-restore.outputs.cache-matched-key || format('Release:{0}', steps.release-restore.outputs.restored_key) }}
-          CACHE_EXACT: ${{ (steps.cache-restore.outputs.cache-hit == 'true' || (steps.release-restore.outputs.restored_key != '' && steps.release-restore.outputs.restored_key == steps.cache-key.outputs.key)) && 'true' || 'false' }}
+          # 精确命中 = 当前工具链指纹的缓存（正式 key 或同指纹的 -early，戳都可用）；回退到旧指纹 / Release 旧代则删戳重编
+          CACHE_EXACT: ${{ (steps.cache-restore.outputs.cache-hit == 'true' || steps.cache-restore.outputs.cache-matched-key == format('{0}-early', steps.cache-key.outputs.key) || (steps.release-restore.outputs.restored_key != '' && steps.release-restore.outputs.restored_key == steps.cache-key.outputs.key)) && 'true' || 'false' }}
         run: |
           cd "$CACHE_ROOT"
           echo "actions/cache 恢复自: ${RESTORED_FROM:-（无）}"

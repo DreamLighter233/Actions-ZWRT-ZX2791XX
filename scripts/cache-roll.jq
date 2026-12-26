@@ -1,6 +1,6 @@
 # cache-roll.jq —— 从 gh cache list 的 JSON 里挑出该删的旧代，输出 "<id>\t<key>"
 #   用法：gh cache list --json id,key,createdAt > all.json && jq -r -f scripts/cache-roll.jq all.json
-#   按前缀分组（剥 -early / 40 位 sha / 6 位周号），每组只保留最新正式 key（没有正式版才留 -early）；
+#   按前缀分组（剥 -early / 40 位工具链指纹 / 6 位周号），每组只保留最新正式 key（没有正式版才留 -early）；
 #   dl 缓存只保留最新一周（旧周是它的子集）。
 [ .[]
   | select(.key | startswith("zwrt-"))
