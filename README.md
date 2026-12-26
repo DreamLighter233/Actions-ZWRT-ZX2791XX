@@ -35,9 +35,6 @@ diy-part1.sh              可选插件 / 本地包注入（packages/<包名>/ �
 diy-part2.sh              时区定制（config_generate 默认值 + uci-defaults + zoneinfo-asia）
 ```
 
-> `scripts/init_build_environment.sh` 是可选钩子：存在就用它装依赖，不存在则退回上游
-> `build-scripts.immortalwrt.org/init_build_environment.sh`（与 758x 相同）。
-
 ## 使用顺序
 
 1. **先预热缓存**（首次 / 换分支 / 换 host 模式时）：`Actions → Warm Build Cache (ZWRT) → Run workflow`
