@@ -277,6 +277,11 @@ jobs:
       PROFILE: ${{ matrix.profile }}
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
       - name: Resolve device profile
         id: resolve
         run: |
