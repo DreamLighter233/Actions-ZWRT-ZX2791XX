@@ -1,8 +1,7 @@
 # ZWRT GitHub Actions 编译流程
 
-以 [Actions-PonWrt-AN758X](https://github.com/qwe-qaq/Actions-PonWrt-AN758X) 的 AN758x 编译流程为蓝本，
 为 ZWRT（ZTE ZX279133 / ZX279132，subtarget `zx279133`）构建的完整 GitHub Actions 编译流程。
-源码来源：[fxfall/ZWRT](https://github.com/fxfall/ZWRT)（upstream）与 [qwe-qaq/ZWRT](https://github.com/qwe-qaq/ZWRT)（fork）。
+源码来源：[fxfall/ZWRT](https://github.com/fxfall/ZWRT)（upstream）。
 
 ## 目录结构
 
@@ -49,35 +48,6 @@ diy-part2.sh              时区定制（config_generate 默认值 + uci-default
    也可填 `zte_g7615v2,zte_f7615tv3` 只编指定机型。结果聚合到同一个 Release（tag：`zwrt-batch-<分支>`）。
 4. 日常维护：`cache-keepalive`（每 3 天自动，保活 actions/cache）、`cache-clean`（每周一自动 rollover，或手动选择模式）。
 
-## 与 758x 流程的对应改造
-
-| 758x（Airoha AN758x） | ZWRT 版 | 说明 |
-| --- | --- | --- |
-| `source` 选项 `fork` / `pbs05/ponwrt` | `fork` / `fxfall/ZWRT` | `REPO_URL` 仍是 `source == 'fork' ? qwe-qaq/ZWRT : fxfall/ZWRT` 的三元判断 |
-| 默认分支 `master` | 默认分支 `next` | `branch` 用 `string` 输入（fork 的 `feat/sk-d849l` 带斜杠，不能做 choice） |
-| `soc` 选项 `an7581` / `an7583` | 无 `soc`；`SUBTARGET: zx279133` 固定 | ZX279133 与 ZX279132 共用 `zte/zx279133` 一个 subtarget，`chip` 由 `configs/chip-map.txt` 判定 |
-| `DEVICE_NAME = ponwrt-<soc>-<profile>-<host_mode>` | `zwrt-zx279133-<profile>-<host_mode>` | Release tag = `DEVICE_NAME-<分支>`，删除旧 tag 的模式也依赖它 |
-| 缓存 key `ponwrt-<源>-<分支>-<soc>-<sha40>` | `zwrt-<源>-<分支>-zx279133-<host_mode>-<sha40>` | 前缀落在 `scripts/zwrt-cache.sh` 的 `cache_prefix()`；`dl` 缓存 key `zwrt-dl-<源>-<分支>-<YYYYWW>` |
-| `configs/<profile>.config` 12 份 + `Apply device profile` 裁剪 | 3 行最小 `.config` + 分组 `extra-*.config` + `optional-packages.config` | ZWRT 官方 build-guide 推荐 3 行最小配置，`DEVICE_PACKAGES` 由 `target.mk` / `image/*.mk` / `Config.in` 自动装配，不再裁剪 |
-| `Validate configuration` 校验 PON 关键包（`kmod-airoha-xpon` 等） | `validate-config.sh`：机型符号 + `.targetinfo`、`kmod-zte-npu / kmod-zte-fnoffload / zte-core / zx-sec-ctl …`、DEVICE_PACKAGES 闭环、WiFi 分组、主题、可选包复核 | 硬失败只留「机型不存在 / 关键包被剔除 / 设备包没选中」三类 |
-| `Probe FTTR repos visibility` + App 令牌 + 凭证注入（4 个步骤） | 删除 | ZWRT 无私有仓库依赖，公开 clone 即可 |
-| `opt_arm64ce` / `opt_chacha` / `opt_eip93` 加密开关 + `diy-part2-crypto.sh` | 删除 | AN758x 专属内核加密项；ZWRT 内核由 target 决定，不做 diy 注入 |
-| 5G WiFi 默认值（CN / HE160 等） | 删除 | ZWRT 有 mt76 / ath12k / mt7996e 三套无线栈，统一写会破坏非 mt76 机型 |
-| `gcc-riscv64-unknown-elf`（MT7916 NPU 固件 tdma_retry） | 删除 | 属于 AN758x 固件包依赖 |
-| `Organize files`：`cd bin/targets/*/*` | 固定 `bin/targets/zte/${SUBTARGET}` | 显式检查目录并打印产物；ZX279132 机型文件也在该目录（文件名带 `zx279132-` 前缀） |
-| `Stamp firmware`：内联 python 只认 `*-squashfs-sysupgrade*.itb` | `scripts/stamp-firmware.sh` | ZWRT 主固件同时存在 `*-squashfs-sysupgrade.bin` 与 `*.itb`，脚本两者都改名并同步 `profiles.json` / `sha256sums`；仅 initramfs 机型只 warning |
-| 发布 glob（.bin/.ubi/.fip/.itb/...） | 同一份 glob 列表 | ZWRT 产出以 `*-initramfs.itb`、`*-squashfs-sysupgrade.bin`、`manifest`、`profiles.json`、`sha256sums` 为主 |
-| 批量 `socs` 矩阵轮换 | 单个 `cache-rollover` job | 所有机型共用一条前缀 `zwrt-<源>-<分支>-zx279133-<host_mode>` |
-| 批量 `soc_first` 独占 Release 缓存备份 | `matrix.first == 'true'` | 同上：同前缀只让首个 job 上传 `.tzst` 备份，避免并发覆盖 |
-| `warm-cache` 矩阵 `soc × host_mode` | 矩阵只有 `host_mode` | 单 subtarget；矩阵值仍是 ASCII `prebuilt` / `source`，中文选项在 `prepare` 映射 |
-
-保持不变的部分（逐字同源）：
-
-- 源码选择方式：`source` 的 `fork` / 上游二选一 + `REPO_URL` 三元判断；`repository_dispatch` 触发时输入为空由 env 的 `|| 默认值` 兜底。
-- 构建步骤顺序：Clone → Compute key → Restore cache → Release 备份 → Prepare restored → dl 缓存 → feeds → diy-part1 → Relax cargo → 配置 → diy-part2 → host 加速 → defconfig 校验 → toolchain → `-early` 存缓存 → ccache → SSH → make download → 存 dl → 编译 → 诊断 → 存缓存 / Release 备份 → 产物 → 发布 → 清旧 run / 旧 Release。
-- 缓存规则：`key = 前缀 + 提交号`、`restore-keys = 前缀-`、只缓存 `.ccache + staging_dir/host* + tool*`、`-early` 防超时、Release `cache-backup` 的 `.tzst` 备份（≤2 GiB）、`prepare` 刷新非 target 戳、`freeze` 冻 source 模式的 build_dir 戳、`cache-roll.jq` 分组保留非 `-early` 正式 key。
-- host 预编译加速（Go external bootstrap / BPF 用系统 LLVM / 关 Python PGO / Rust 用 rustup），全部软失败可退回源码编译。
-- 产物与发布规则：`FW_TS_NAME` 时间戳、`profiles.json` / `sha256sums` 同步、`UPLOAD_RELEASE` / `release_backup` / `ignore_cache` / `scope=toolchain-only` / `prebuilt_host` / `ssh` 开关语义、`Delete workflow runs`、`Remove old releases`、批量 ZIP + 平铺 sysupgrade 的单一 Release 与 `prune_release`。
 
 ## 单机型输入（build-zwrt.yml）
 
