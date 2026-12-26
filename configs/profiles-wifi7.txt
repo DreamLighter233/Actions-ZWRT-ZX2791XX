@@ -1,0 +1,5 @@
+# Wi-Fi 7 机型（4 个：ath12k 2 / mt7996e 2）
+zte_g100p-17n3-256m
+zte_g100s-17n3
+zte_g7715v5
+zte_zxslc-sr7420

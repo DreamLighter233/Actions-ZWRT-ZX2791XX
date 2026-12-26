@@ -1,0 +1,30 @@
+# optional_packages 输入合法符号白名单
+# 非 CONFIG_ 开头自动补 CONFIG_PACKAGE_ 前缀；拼错会被 Generate .config 直接拒绝
+luci-app-prism           # 轻量透明代理 + NPU TUN 直通
+luci-app-flowproxy       # FlowProxy 分流管理
+luci-app-lumen           # Lumen：DDNS / 证书 / 端口转发 / 系统
+luci-app-zte-iptv        # IPTV 组播 / 转单播
+luci-app-zte-audit       # ZTE 流量审计
+luci-app-zte-sqm         # NPU Smart SQM 前端
+luci-app-zte-pon         # PON 光模块状态页（PON 机型默认已带）
+luci-app-zte-fwslot      # 双固件槽切换（SR1010 系默认已带）
+luci-app-zte-fttr        # FTTR 下行控制面（FTTR 机型默认已带，勿全局强制）
+luci-app-zte-oc          # ZTE OC 控制页
+luci-app-fwupdate        # GitHub Releases 在线升级
+luci-app-lxc             # LXC 容器管理
+luci-theme-aerowrt       # Aerowrt 主题
+luci-theme-argon         # Argon 主题（theme=argon 时自动开启）
+dae                      # dae 透明代理（需 BTF / clang，见下方构建选项）
+mcfast                   # eBPF 组播入口快转
+kmod-mt7915e             # 手动给 SK-D849N CU 这类可选无线机型补 mt76
+kmod-mt7916-firmware
+kmod-ath12k
+ath12k-firmware-qcn9274
+kmod-mt7996e
+kmod-mt7990-firmware
+CONFIG_KERNEL_DEBUG_INFO_BTF
+CONFIG_KERNEL_BPF
+CONFIG_KERNEL_BPF_SYSCALL
+CONFIG_KERNEL_BPF_EVENTS
+CONFIG_DEVEL
+CONFIG_TARGET_ROOTFS_INITRAMFS

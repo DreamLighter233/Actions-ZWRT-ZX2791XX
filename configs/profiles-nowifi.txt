@@ -1,0 +1,16 @@
+# 不带 WiFi 机型（15 个）
+cmdc_hx5-9salite
+skyworth_sk-d840l
+skyworth_sk-d840n
+skyworth_sk-d841n
+skyworth_sk-d849n-cu
+star_sg350h
+star_sg651h
+zte_f7005mv3
+zte_f7005tv3
+zte_f7015mv3
+zte_f7015tv3
+zte_f7015uv3b
+zte_g100
+zte_zxslc-sr1010
+zte_zxslc-sr1010-max

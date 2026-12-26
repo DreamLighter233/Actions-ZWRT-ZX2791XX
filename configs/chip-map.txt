@@ -1,0 +1,41 @@
+# <profile> <chip> <wifi_stack>
+# chip: zx279133 / zx279132（两代 SoC 共用 zx279133 subtarget，由 DEVICE_DTS 前缀区分）
+# wifi_stack: mt76 / ath12k / mt7996e / none
+# 共 37 个机型 = fxfall/ZWRT:next 的 36 个 + qwe-qaq/ZWRT:feat/sk-d849l 独有 1 个
+cmcc_fxm6000 zx279133 mt76
+cmdc_dcmg150 zx279133 mt76
+cmdc_hx5-9salite zx279133 none
+cmdc_hx5-fm1pro zx279132 mt76
+skyworth_sk-d840l zx279133 none
+skyworth_sk-d840n zx279133 none
+skyworth_sk-d841n zx279133 none
+skyworth_sk-d847n zx279133 mt76
+skyworth_sk-d849l zx279133 mt76
+skyworth_sk-d849n-cu zx279133 none
+star_sg350h zx279133 none
+star_sg651h zx279133 none
+star_sg659hz zx279133 mt76
+zte_f7005mv3 zx279133 none
+zte_f7005tv3 zx279133 none
+zte_f7015mv3 zx279133 none
+zte_f7015tv3 zx279133 none
+zte_f7015uv3b zx279133 none
+zte_f7615mv3 zx279133 mt76
+zte_f7615mv30 zx279133 mt76
+zte_f7615tv3 zx279133 mt76
+zte_f7615uv3b zx279133 mt76
+zte_g100 zx279132 none
+zte_g100p-17n3-256m zx279133 mt7996e
+zte_g100s-17n3 zx279133 mt7996e
+zte_g1615-cmcc zx279133 mt76
+zte_g7606v6 zx279133 mt76
+zte_g7611v2 zx279133 mt76
+zte_g7615 zx279132 mt76
+zte_g7615a zx279132 mt76
+zte_g7615av5 zx279133 mt76
+zte_g7615v2 zx279133 mt76
+zte_g7715v5 zx279133 ath12k
+zte_hx5_fm1pro zx279132 mt76
+zte_zxslc-sr1010 zx279133 none
+zte_zxslc-sr1010-max zx279133 none
+zte_zxslc-sr7420 zx279133 ath12k

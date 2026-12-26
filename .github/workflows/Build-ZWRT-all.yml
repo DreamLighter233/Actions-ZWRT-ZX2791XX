@@ -1,0 +1,1703 @@
+name: Actions Build ZWRT ALL (ZTE ZX279133)
+
+# 一次触发 -> prepare 生成机型矩阵 -> 每个机型一个 job（其余步骤与 build-zwrt.yml 逐字同源）
+#   · profiles 留空 / all  : 展开 configs/profiles.txt 里的全部 37 个机型
+#   · profiles=a,b,c       : 只编这几台，逗号 / 空格 / 分号 / 换行分隔，自动去重
+#   每个 job 独立 clone / feeds / defconfig / make，独立产出固件 artifact；
+#   host/toolchain 缓存前缀不含机型（zwrt-<源站>-<分支>-zx279133-<host_mode>），
+#   同源同分支下所有机型天然共用一份，因此 cache-rollover 只需轮换一条前缀。
+#   发布统一由下游 publish job 聚合到【一个】Release（固定 tag: zwrt-batch-<分支>）。
+
+env:
+  BUILD_ROOT: /workdir
+  SOURCE: ${{ github.event.inputs.source || 'fxfall/ZWRT' }}
+  REPO_URL: ${{ github.event.inputs.source == 'fork' && 'https://github.com/qwe-qaq/ZWRT' || 'https://github.com/fxfall/ZWRT' }}
+  FEEDS_CONF: ''
+  DIY_P1_SH: diy-part1.sh
+  DIY_P2_SH: diy-part2.sh
+  UPLOAD_BIN_DIR: false
+  UPLOAD_FIRMWARE: true
+  UPLOAD_RELEASE: ${{ github.event.inputs.upload_release || 'true' }}
+  # 发布前清掉滚动 Release 里非白名单的历史资产（默认开，可关）
+  PRUNE_RELEASE: ${{ github.event.inputs.prune_release || 'true' }}
+  USE_DL_CACHE: true
+  USE_CCACHE: false
+  CCACHE_MAXSIZE: 2G
+  PREBUILT_HOST: ${{ github.event.inputs.prebuilt_host == 'false' && 'false' || 'true' }}
+  HOST_MODE: ${{ github.event.inputs.prebuilt_host == 'false' && 'source' || 'prebuilt' }}
+  CACHE_ROOT: /workdir/openwrt
+  CACHE_RELEASE: cache-backup
+  RELEASE_BACKUP: ${{ github.event.inputs.release_backup == 'false' && 'false' || 'true' }}
+  TZ: Asia/Shanghai
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  REPO_BRANCH: ${{ github.event.inputs.branch || 'next' }}
+  # ZWRT 的 ZX279133 与 ZX279132 共用 zte/zx279133 一个 subtarget；
+  # 这个值必须与 scripts/zwrt-cache.sh 的 cache_prefix 一致，否则 key / 前缀对不上
+  SUBTARGET: zx279133
+  CHIP_INPUT: auto
+  EXTRA_CONFIG: ${{ github.event.inputs.extra_config || '' }}
+  AUTO_EXTRA_CONFIG: ${{ github.event.inputs.auto_extra_config || 'auto' }}
+  THEME: ${{ github.event.inputs.theme || 'argon' }}
+  PACKAGE_CONFIG: ${{ github.event.inputs.package_config || 'configs/optional-packages.config' }}
+  OPTIONAL_PACKAGES: ${{ github.event.inputs.optional_packages || '' }}
+  BUILD_SCOPE: ${{ github.event.inputs.scope || 'firmware' }}
+  IGNORE_CACHE: ${{ github.event.inputs.ignore_cache || 'false' }}
+  FW_AUTHOR: ${{ github.event.inputs.fw_author || 'qwe' }}
+  FW_BUILD_TIME: ''                 # 留空 = 自动取构建时时间（Asia/Shanghai）
+  FW_DESC_SUFFIX: ''               # 留空 = 由脚本给默认值
+  # 固件文件名插入构建时间戳。下划线无冒号：upload-artifact 拒绝 `: " < > | * ?`。
+  # 改名后同名覆盖失效，旧资产会累积在同一个 Release，需手动清理。
+  FW_TS_NAME: ${{ github.event.inputs.fw_ts_name == 'false' && 'false' || 'true' }}
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: '编译源码仓库（fxfall/ZWRT = upstream；fork = qwe-qaq/ZWRT，含 skyworth_sk-d849l 等独有板级）'
+        required: true
+        default: 'fxfall/ZWRT'
+        type: choice
+        options:
+          - fxfall/ZWRT
+          - fork
+      branch:
+        description: 'ZWRT 源码分支（手动输入，如 next / feat/sk-d849l；须与所选源码仓库一致）'
+        required: true
+        default: 'next'
+        type: string
+      profiles:
+        description: '批量机型，逗号/空格分隔；留空或 all = configs/profiles.txt 全部 37 个机型'
+        required: false
+        default: 'all'
+        type: string
+      max_parallel:
+        description: '机型矩阵最大并发数（免费账户建议 3，留空=3）'
+        required: false
+        default: '3'
+        type: string
+      extra_config:
+        description: '自定义 diffconfig 路径（相对本仓库；显式指定优先于按 WiFi 分组自动套用）'
+        required: false
+        default: ''
+      auto_extra_config:
+        description: '按机型分组自动套用 configs/extra-{wifi6,wifi7,nowifi}.config（off = 纯上游配置；带 WiFi 机型仍强制开启无线）'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - 'off'
+      theme:
+        description: 'LuCI 主题（argon / design / aerowrt / bootstrap / none）'
+        required: false
+        default: 'argon'
+        type: choice
+        options:
+          - argon
+          - design
+          - aerowrt
+          - bootstrap
+          - none
+      package_config:
+        description: '可选包 diffconfig 路径（=y 决定编译）；none = 不追加'
+        required: false
+        default: 'configs/optional-packages.config'
+      optional_packages:
+        description: '可选插件开关，逗号/空格/分号分隔；pkg 开启、-pkg 关闭（白名单见 configs/optional-packages.txt）'
+        required: false
+        default: ''
+      scope:
+        description: '构建范围 (toolchain-only 仅预热工具链缓存)'
+        required: true
+        default: 'firmware'
+        type: choice
+        options:
+          - firmware
+          - toolchain-only
+      ignore_cache:
+        description: '忽略构建缓存强制重编（跳过一次恢复，仍会存新一代）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      release_backup:
+        description: 'Release 备份通道（actions/cache 7 天无访问会回收，Release 不会）'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      prebuilt_host:
+        description: 'Go/Rust/LLVM 用 runner 预编译（false = 全部从源码真实编译，首次 +1.5~2.5 小时）'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      fw_author:
+        description: '构建者标识（写入 Release 说明，不改 VERSION_NUMBER）。留空 = qwe'
+        required: false
+        default: 'qwe'
+      upload_release:
+        description: '固件发布到 Release（false 则只传 Artifact）'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      prune_release:
+        description: '发布前清理滚动 Release 里的非白名单历史资产（只留机型 ZIP / sysupgrade）'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      fw_ts_name:
+        description: 'sysupgrade 固件名加构建时间戳（同步 profiles.json / sha256sums）'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      ssh:
+        description: 'SSH connection to Actions (仅仓库所有者可触发)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+# contents:write 用于发布；actions:write 用于清理旧 run
+permissions:
+  contents: write
+  actions: write
+
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────
+  # prepare：workflow_dispatch 不能直接给 matrix 喂动态数组，先算成 JSON
+  #   · 校验每个机型都在 configs/chip-map.txt（单一数据源）里
+  #   · first = 全局第一个 job，负责「仓库级」动作（删旧 run / 传 Release 缓存备份）
+  # ─────────────────────────────────────────────────────────────────────
+  prepare:
+    name: Resolve profiles
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.gen.outputs.include }}
+      count: ${{ steps.gen.outputs.count }}
+      max_parallel: ${{ steps.gen.outputs.max_parallel }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Build matrix
+        id: gen
+        env:
+          RAW: ${{ github.event.inputs.profiles }}
+          MAXP: ${{ github.event.inputs.max_parallel || '3' }}
+        run: |
+          set -euo pipefail
+          # 并发数只认 1~20 的整数，输错就回落到 3
+          case "$MAXP" in
+            ''|*[!0-9]*) maxp=3 ;;
+            *) maxp=$((MAXP)); [ "$maxp" -ge 1 ] && [ "$maxp" -le 20 ] || maxp=3 ;;
+          esac
+          # 逗号 / 分号 / 换行 / 空白都当分隔符
+          raw=$(printf '%s' "${RAW:-}" | tr ',;\n' '   ')
+          if [ -z "${raw// /}" ]; then raw=all; fi
+          read -ra P <<< "$raw"
+
+          CHIP_MAP="configs/chip-map.txt"
+          [ -f "$CHIP_MAP" ] || { echo "::error::缺 $CHIP_MAP"; exit 1; }
+
+          declare -A seen=()
+          profiles=()
+          for p in "${P[@]}"; do
+            [ -z "$p" ] && continue
+            if [ "$p" = "all" ]; then
+              # 全量清单以 configs/profiles.txt 为准（37 个 = upstream 36 + fork 独有 sk-d849l）
+              while IFS= read -r line; do
+                line="${line%%#*}"
+                p2="$(printf '%s' "$line" | tr -d '[:space:]')"
+                [ -n "$p2" ] && profiles+=("$p2")
+              done < configs/profiles.txt
+            else
+              profiles+=("$p")
+            fi
+          done
+
+          items=(); i=0
+          for p in "${profiles[@]}"; do
+            [ -n "${seen[$p]:-}" ] && continue
+            seen[$p]=1
+            if ! grep -qE "^${p}[[:space:]]" "$CHIP_MAP"; then
+              echo "::error::机型 '$p' 不在 configs/chip-map.txt —— 检查拼写或该机型是否已在 ZWRT 源码里"
+              exit 1
+            fi
+            first=false; [ $i -eq 0 ] && first=true
+            items+=("{\"profile\":\"$p\",\"first\":\"$first\"}")
+            i=$((i+1))
+          done
+          [ ${#items[@]} -gt 0 ] || { echo "::error::机型列表为空"; exit 1; }
+
+          printf 'include=[%s]\n' "$(IFS=,; echo "${items[*]}")" >> "$GITHUB_OUTPUT"
+          echo "count=${#items[@]}" >> "$GITHUB_OUTPUT"
+          echo "max_parallel=$maxp" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 机型矩阵"
+            echo ""
+            echo "- 机型数：${#items[@]}（subtarget 固定为 zx279133，芯片 / 无线栈由 configs/chip-map.txt 判定）"
+            echo "- 并发上限：${maxp}"
+            echo "- 机型：${profiles[*]}"
+            echo ""
+            echo "> 每个 job 独立编译、独立出 artifact；fail-fast=false，一台失败不影响其余。"
+            echo "> 所有机型聚合到下游 publish job 的同一个 Release（tag: zwrt-batch-<分支>）。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false                                   # 一台挂了不牵连其它机型
+      max-parallel: ${{ fromJSON(needs.prepare.outputs.max_parallel) }}
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.include) }}
+    name: Build ${{ matrix.profile }}
+    runs-on: ubuntu-24.04
+    # 每个机型独立计时；首次冷构建易超时，建议先跑一次 toolchain-only 预热
+    timeout-minutes: 350
+
+    # matrix 下 outputs 只反映最后完成的那个 job；cache-rollover 改为按
+    # workflow 级 env（SOURCE / REPO_BRANCH / SUBTARGET / HOST_MODE）自己算前缀，不依赖这里
+    outputs:
+      cache_prefix: ${{ steps.cache-key.outputs.prefix }}
+      cache_key: ${{ steps.cache-key.outputs.key }}
+    env:
+      # 每个 job 只编自己那一台（机型来自 prepare 矩阵）
+      PROFILE: ${{ matrix.profile }}
+
+    steps:
+      - name: Resolve device profile
+        id: resolve
+        run: |
+          PROFILE="${PROFILE}"
+
+          # 用「年+周」做 dl 缓存版本号：用 run_id 会每轮存一份新副本，刷爆 10GB 配额
+          echo "week=$(date +%Y%W)" >> "$GITHUB_OUTPUT"
+
+          # 分支名合法性：会直接拼进 git clone 与缓存 key
+          case "$REPO_BRANCH" in
+            ''|-*|*..*|*//*|*' '*) echo "::error::非法分支名: '$REPO_BRANCH'"; exit 1 ;;
+          esac
+          printf '%s' "$REPO_BRANCH" | grep -qE '^[A-Za-z0-9._/-]+$' \
+            || { echo "::error::分支名只允许 [A-Za-z0-9._/-]: '$REPO_BRANCH'"; exit 1; }
+
+          # 芯片 / 无线栈 / 分组：configs/chip-map.txt 是单一数据源
+          CHIP_MAP="$GITHUB_WORKSPACE/configs/chip-map.txt"
+          [ -f "$CHIP_MAP" ] || { echo "::error::缺 $CHIP_MAP"; exit 1; }
+          MAP_LINE="$(grep -E "^${PROFILE}[[:space:]]" "$CHIP_MAP" | head -1)"
+          if [ -z "$MAP_LINE" ]; then
+            echo "::error::机型 ${PROFILE} 不在 configs/chip-map.txt —— 先登记 <profile> <chip> <wifi_stack>"
+            exit 1
+          fi
+          AUTO_CHIP="$(printf '%s' "$MAP_LINE" | awk '{print $2}')"
+          WIFI_STACK="$(printf '%s' "$MAP_LINE" | awk '{print $3}')"
+
+          # 若传入的 chip 与机型冲突，以机型为准（直接报错）
+          CHIP="${CHIP_INPUT:-auto}"
+          case "$CHIP" in
+            auto) CHIP="$AUTO_CHIP" ;;
+            zx279133|zx279132) ;;
+            *) echo "::error::未知 chip='$CHIP'（可选 auto / zx279133 / zx279132）"; exit 1 ;;
+          esac
+          if [ "$CHIP" != "$AUTO_CHIP" ]; then
+            echo "::error::芯片与机型不匹配：${PROFILE} 对应 ${AUTO_CHIP}，但输入 chip=${CHIP}"
+            exit 1
+          fi
+
+          in_list() { grep -qxF "$1" "$2" 2>/dev/null; }
+          if in_list "$PROFILE" "$GITHUB_WORKSPACE/configs/profiles-wifi7.txt"; then
+            WIFI_GROUP=wifi7
+          elif in_list "$PROFILE" "$GITHUB_WORKSPACE/configs/profiles-wifi6.txt"; then
+            WIFI_GROUP=wifi6
+          elif in_list "$PROFILE" "$GITHUB_WORKSPACE/configs/profiles-nowifi.txt"; then
+            WIFI_GROUP=nowifi
+          else
+            echo "::error::机型 ${PROFILE} 不在 profiles-{wifi6,wifi7,nowifi}.txt 任一清单里（configs 数据不一致）"
+            exit 1
+          fi
+
+          # skyworth_sk-d849l 的板级支持只在 qwe-qaq/ZWRT（feat/sk-d849l）；这里只提示，
+          # 最终由 Validate configuration 对 tmp/.targetinfo 硬校验
+          if [ "$PROFILE" = "skyworth_sk-d849l" ] && [ "${SOURCE}" != "fork" ]; then
+            echo "::warning::skyworth_sk-d849l 的板级支持只在 qwe-qaq/ZWRT（source=fork，分支 feat/sk-d849l）；当前 SOURCE=${SOURCE}"
+          fi
+
+          echo "CHIP=${CHIP}" >> "$GITHUB_ENV"
+          echo "WIFI_STACK=${WIFI_STACK}" >> "$GITHUB_ENV"
+          echo "WIFI_GROUP=${WIFI_GROUP}" >> "$GITHUB_ENV"
+          echo "PROFILE=${PROFILE}" >> "$GITHUB_ENV"
+          # DEVICE_NAME 同时决定 artifact 名 / Release tag / 旧 tag 清理三处；
+          # 末尾带 host 模式，source 与 prebuilt 并行时产物不互相覆盖。
+          echo "DEVICE_NAME=zwrt-${SUBTARGET}-${PROFILE}-${HOST_MODE}" >> "$GITHUB_ENV"
+
+          echo "========================================"
+          echo "Subtarget: ${SUBTARGET}"
+          echo "Chip     : ${CHIP}（configs/chip-map.txt）"
+          echo "Profile  : ${PROFILE}"
+          echo "WiFi     : ${WIFI_GROUP} / stack=${WIFI_STACK}"
+          echo "Source   : ${SOURCE} (${REPO_URL})"
+          echo "Branch   : ${REPO_BRANCH}"
+          echo "Scope    : ${BUILD_SCOPE}"
+          echo "HostMode : ${HOST_MODE}"
+          echo "Theme    : ${THEME}"
+          echo "========================================"
+
+      - name: Free disk space & init build environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          # --- 删除预装大件 ---
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/lib/jvm \
+            /usr/local/share/powershell /usr/share/swift 2>/dev/null || true
+          sudo docker image prune --all --force 2>/dev/null || true
+          sudo -E apt-get -yqq purge firefox snapd 2>/dev/null || true
+
+          # 8G Swap：aarch64 工具链/内核编译需要
+          sudo swapoff -a 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile && sudo swapon /swapfile
+
+          # --- 安装编译依赖 ---
+          sudo -E apt-get -yqq update
+          sudo -E apt-get -yqq install build-essential clang llvm dwarves \
+            libssl-dev libelf-dev bc flex bison python3 python3-distutils \
+            xz-utils tar unzip zip zstd dos2unix ccache gettext \
+            rsync file wget curl git subversion 2>/dev/null || true
+
+          # host 加速三件套：golang / rustup / BPF 用的 clang-llvm（prebuilt_host=true 才会用到）
+          sudo -E apt-get -yqq install golang-go rustup libclang-dev libbpf-dev lld 2>/dev/null || \
+            echo "::warning::runner 工具链未装全，host 加速会部分失效（prepare-build-host / prepare-rust 会退回源码编译）"
+          which rustup >/dev/null 2>&1 && {
+            rustup toolchain install stable --profile minimal 2>/dev/null || true
+            rustup default stable 2>/dev/null || true
+          }
+
+          # 优先用入仓脚本，避免 curl|bash 的供应链风险
+          if [ -x "$GITHUB_WORKSPACE/scripts/init_build_environment.sh" ]; then
+            bash "$GITHUB_WORKSPACE/scripts/init_build_environment.sh" || true
+          else
+            sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.org/init_build_environment.sh)' || true
+          fi
+
+          sudo -E apt-get -yqq autoremove --purge
+          sudo -E apt-get -yqq clean
+          sudo -E timedatectl set-timezone "$TZ"
+
+          # BUILD_ROOT 必须是 workflow 级静态值：写成 GITHUB_ENV 后，
+          # cache 的 path 里 ${{ env.BUILD_ROOT }} 会解析成空串，dl 缓存全部 miss。
+          sudo mkdir -p /workdir
+          sudo chown "$USER":"$USER" /workdir
+
+          echo "磁盘空间:"; df -hT
+          echo "内存/Swap:"; free -h
+
+      - name: Clone source code
+        run: |
+          cd "$BUILD_ROOT"
+          df -hT "$PWD"
+          git clone "$REPO_URL" -b "$REPO_BRANCH" --single-branch --depth=1 openwrt
+          ln -sf "$BUILD_ROOT/openwrt" "$GITHUB_WORKSPACE/openwrt"
+
+          # 输入为空时回退默认值，别让 diy-part2.sh 拿到空串
+          echo "FW_AUTHOR=${FW_AUTHOR:-qwe}" >> "$GITHUB_ENV"
+
+          cd openwrt && echo "commit: $(git rev-parse --short HEAD)"
+          # 先建空目录：actions/cache 遇到不存在的 path 会跳过该条目
+          mkdir -p .ccache
+
+      # 缓存 key = zwrt-<源站>-<分支>-zx279133-<上游提交号>
+      # 机型不进前缀，同一分支下所有机型共用一份 host/toolchain 缓存。
+      - name: Compute cache key
+        id: cache-key
+        run: |
+          S="$GITHUB_WORKSPACE/scripts/zwrt-cache.sh"
+          [ -f "$S" ] || { echo "::error::缺 $S"; exit 1; }
+          dos2unix "$S" 2>/dev/null || true
+          chmod +x "$S"
+          bash "$S" key "$CACHE_ROOT"
+
+          # dl key 统一 slug：SOURCE 带 `/`，写法不一致会让按前缀批量清理漏掉
+          echo "SOURCE_SLUG=$(printf '%s' "${SOURCE:-unknown}" | tr -c 'A-Za-z0-9._-' '-')" >> "$GITHUB_ENV"
+
+      # 恢复构建缓存：restore-keys 用前缀+"-"回退，提交号变了也能命中上一代。
+      # ⚠ 只缓存 host*/tool*，不缓存 target-*（固件包产物每轮都要重来）。
+      - name: Restore build cache
+        id: cache-restore
+        if: env.IGNORE_CACHE != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ steps.cache-key.outputs.prefix }}-
+          path: |
+            ${{ env.CACHE_ROOT }}/.ccache
+            ${{ env.CACHE_ROOT }}/staging_dir/host*
+            ${{ env.CACHE_ROOT }}/staging_dir/tool*
+
+      # Release 备份通道：actions/cache 7 天无访问即回收，仓库停摆就靠它兜底
+      - name: Restore cache from Release backup
+        id: release-restore
+        if: >-
+          env.IGNORE_CACHE != 'true'
+          && env.RELEASE_BACKUP == 'true'
+          && steps.cache-restore.outputs.cache-matched-key == ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd "$CACHE_ROOT"
+          PREFIX="${{ steps.cache-key.outputs.prefix }}"
+
+          if ! gh release view "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+            echo "Release $CACHE_RELEASE 还不存在（首次运行），走真编译"
+            exit 0
+          fi
+
+          # 该前缀下最新的一份；没有就认命
+          ASSET=$(gh release view "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" \
+                    --json assets -q '.assets[] | "\(.createdAt) \(.name)"' 2>/dev/null \
+                  | grep " ${PREFIX}-" | sort -r | head -1 | awk '{print $2}')
+
+          if [ -z "$ASSET" ]; then
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+            echo "Release 里没有 ${PREFIX}-* 的备份"
+            exit 0
+          fi
+
+          echo "从 Release 取备份: $ASSET"
+          which unzstd >/dev/null 2>&1 || sudo -E apt-get -yqq install zstd >/dev/null 2>&1 || true
+
+          if ! gh release download "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" -p "$ASSET" -D .; then
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::下载 $ASSET 失败"
+            exit 0
+          fi
+
+          if bash "$GITHUB_WORKSPACE/scripts/zwrt-cache.sh" unpack "$CACHE_ROOT" "./$ASSET"; then
+            rm -f "./$ASSET"
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+            # 资产名去掉 .tzst 等于本次 key，才算「这份缓存就是当前提交编的」
+            echo "restored_key=${ASSET%.tzst}" >> "$GITHUB_OUTPUT"
+            echo "✅ 已从 Release 备份恢复: $ASSET"
+          else
+            rm -f "./$ASSET"
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::解压 $ASSET 失败，走真编译"
+          fi
+
+      # 恢复后让 make 认账：刷新非 target 戳 + 写 tmp/.build。
+      # 漏了这步 make 会重编工具链，日志却显示 Cache restored —— 假命中。
+      - name: Prepare restored build cache
+        if: >-
+          env.IGNORE_CACHE != 'true'
+          && (steps.cache-restore.outputs.cache-matched-key != ''
+              || steps.release-restore.outputs.restored == 'true')
+        env:
+          RESTORED_FROM: ${{ steps.cache-restore.outputs.cache-matched-key || format('Release:{0}', steps.release-restore.outputs.restored_key) }}
+          # 精确命中 = 缓存就是这个提交编的；前缀回退 / 旧代都不算，必须重编
+          CACHE_EXACT: ${{ (steps.cache-restore.outputs.cache-hit == 'true' || (steps.release-restore.outputs.restored_key != '' && steps.release-restore.outputs.restored_key == steps.cache-key.outputs.key)) && 'true' || 'false' }}
+        run: |
+          cd "$CACHE_ROOT"
+          echo "来源: $RESTORED_FROM"
+          echo "actions/cache 精确命中: ${{ steps.cache-restore.outputs.cache-hit }}"
+          echo "Release 备份恢复: ${{ steps.release-restore.outputs.restored }} / key=${{ steps.release-restore.outputs.restored_key }}"
+          bash "$GITHUB_WORKSPACE/scripts/zwrt-cache.sh" prepare "$CACHE_ROOT"
+
+      # dl 下载缓存（2~5 GB）。不用 save-always（v5 已失效），显式 restore+save，
+      # 否则构建一失败，这一趟下的几个 G 就白下了。
+      - name: Restore dl cache
+        id: dl-restore
+        if: env.USE_DL_CACHE == 'true'
+        uses: actions/cache/restore@v5
+        continue-on-error: true
+        with:
+          path: /workdir/openwrt/dl
+          # 按分支+周号复用同一条目；key 里用 SOURCE_SLUG，别用带 `/` 的 SOURCE
+          key: zwrt-dl-${{ env.SOURCE_SLUG }}-${{ env.REPO_BRANCH }}-${{ steps.resolve.outputs.week }}
+          restore-keys: |
+            zwrt-dl-${{ env.SOURCE_SLUG }}-${{ env.REPO_BRANCH }}-
+
+      - name: Update & install feeds
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+          # ZWRT 的 feeds.conf.default 已把 immortalwrt/packages、fxfall/luci 等
+          # 锁定到具体 commit，这里保持原样（FEEDS_CONF 仅作可选覆盖）。
+          if [ -n "${FEEDS_CONF}" ] && [ -e "$GITHUB_WORKSPACE/${FEEDS_CONF}" ]; then
+            cp "$GITHUB_WORKSPACE/${FEEDS_CONF}" feeds.conf.default
+          fi
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Pull optional plugins (diy-part1.sh)
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+          chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH"
+          "$GITHUB_WORKSPACE/$DIY_P1_SH"
+
+      # 摘掉 cargo 的 --frozen/--offline：dl/cargo 缓存只增不减，
+      # 上游加新依赖时缓存里没有，不留联网补救会直接编挂。--locked 保留。
+      - name: Relax cargo offline flags
+        continue-on-error: true
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+          S="$GITHUB_WORKSPACE/scripts/patch-cargo-offline.sh"
+          [ -f "$S" ] || { echo "::warning::缺 $S，跳过"; exit 0; }
+          dos2unix "$S" 2>/dev/null || true
+          bash "$S" "$BUILD_ROOT/openwrt"
+
+      # ZWRT 的配置入口。758x 这里是「configs/<profile>.config + Apply device profile 裁剪」，
+      # ZWRT 官方推荐 3 行最小 .config：DEVICE_PACKAGES 由 target.mk / image/*.mk / Config.in
+      # 自动装配，不需要也不应该外部裁剪，因此合并成一个步骤。
+      - name: Load custom configuration
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+
+          # 可选 files/ 覆盖（随 CI 仓库一起下发）
+          if [ -d "$GITHUB_WORKSPACE/files" ]; then
+            mkdir -p files
+            cp -r "$GITHUB_WORKSPACE/files/." files/
+            [ -d files/sbin ] && chmod +x files/sbin/* 2>/dev/null
+            [ -d files/etc/uci-defaults ] && chmod +x files/etc/uci-defaults/* 2>/dev/null
+          fi
+
+          # 3 行最小 .config：目标平台 + subtarget + 机型
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}=y
+          EOF
+          echo "✅ 已生成最小 .config：zte / zx279133 / DEVICE_${PROFILE}"
+
+          set_sym() {
+            local sym="$1" val="$2"
+            sed -i -E '/^#? ?'"${sym}"'([[:space:]]|=|$)/d' .config
+            if [ "$val" = 'y' ]; then
+              echo "${sym}=y" >> .config
+            else
+              echo "# ${sym} is not set" >> .config
+            fi
+          }
+
+          # 附加 diffconfig：显式指定 > 按 WiFi 分组自动套用 > 不追加；wifi7 按无线栈选配置
+          FORCE_CFG="configs/extra-${WIFI_GROUP}.config"
+          if [ "$WIFI_GROUP" = 'wifi7' ] && [ "$WIFI_STACK" = 'mt7996e' ]; then
+            FORCE_CFG="configs/extra-wifi7-mt7996.config"
+          fi
+          CFG="$EXTRA_CONFIG"
+          if [ -z "$CFG" ] && [ "$AUTO_EXTRA_CONFIG" = 'auto' ]; then
+            CFG="$FORCE_CFG"
+          fi
+          if [ -n "$CFG" ]; then
+            if [ ! -e "$GITHUB_WORKSPACE/$CFG" ]; then
+              echo "::error::找不到附加配置: $CFG"; exit 1
+            fi
+            cat "$GITHUB_WORKSPACE/$CFG" >> .config
+            echo "✅ 已追加附加配置: $CFG（$([ -n "$EXTRA_CONFIG" ] && echo 显式指定 || echo 按 ${WIFI_GROUP}/${WIFI_STACK} 自动套用)）"
+          else
+            echo "ℹ 纯上游配置（auto_extra_config=off 且未指定 extra_config）"
+          fi
+
+          # WIFI_FORCE 区块：带 WiFi 机型无条件补齐本栈符号（是否被 defconfig 剔除交 Validate 复核）
+          if [ "$WIFI_GROUP" = 'wifi6' ] || [ "$WIFI_GROUP" = 'wifi7' ]; then
+            FORCE_SRC="$GITHUB_WORKSPACE/$FORCE_CFG"
+            if [ ! -f "$FORCE_SRC" ]; then
+              echo "::error::缺 ${FORCE_CFG}，无法强制开启无线"; exit 1
+            fi
+            FORCE_TMP="$(mktemp)"
+            awk '/^# WIFI_FORCE_BEGIN/{f=1;next} /^# WIFI_FORCE_END/{f=0} f && /^CONFIG_[A-Za-z0-9_-]+=/{split($1,a,"="); print a[1]}' "$FORCE_SRC" > "$FORCE_TMP"
+            ADDED=0; TOTAL=0
+            while IFS= read -r sym; do
+              [ -n "$sym" ] || continue
+              TOTAL=$((TOTAL + 1))
+              if ! grep -qE "^${sym}=y([[:space:]]|$)" .config; then
+                set_sym "$sym" y
+                ADDED=$((ADDED + 1))
+              fi
+            done < "$FORCE_TMP"
+            rm -f "$FORCE_TMP"
+            if [ "$TOTAL" -eq 0 ]; then
+              echo "::error::WIFI_FORCE 区块为空，未开启任何无线符号"; exit 1
+            fi
+            echo "✅ ${WIFI_GROUP}/${WIFI_STACK}：无线全量强制开启（清单 ${TOTAL} 项，本次补齐 ${ADDED} 项）"
+          fi
+
+          # 可选包 diffconfig：=y 决定编译；optional_packages 输入随后覆盖
+          PKG_CFG="${PACKAGE_CONFIG:-configs/optional-packages.config}"
+          if [ "$PKG_CFG" != 'none' ]; then
+            if [ ! -f "$GITHUB_WORKSPACE/$PKG_CFG" ]; then
+              echo "::error::找不到 package_config: $PKG_CFG"; exit 1
+            fi
+            cat "$GITHUB_WORKSPACE/$PKG_CFG" >> .config
+            echo "✅ 已追加可选包 diffconfig: $PKG_CFG（=y 决定编译；机型专属包交上游按机型装配）"
+          else
+            echo "ℹ package_config=none，不追加可选包 diffconfig"
+          fi
+          echo "PACKAGE_CONFIG_FILE=${PKG_CFG}" >> "$GITHUB_ENV"
+
+          # 主题：argon / design / aerowrt / bootstrap / none
+          THEME_N="${THEME:-argon}"
+          case "$THEME_N" in
+            argon|design|aerowrt|bootstrap|none) ;;
+            *) echo "::warning::未知 theme=${THEME_N}，按 argon 处理"; THEME_N=argon ;;
+          esac
+          for T in argon design aerowrt; do
+            S="CONFIG_PACKAGE_luci-theme-${T}"
+            if [ "$THEME_N" = "$T" ]; then set_sym "$S" y; else set_sym "$S" n; fi
+          done
+          [ "$THEME_N" = 'bootstrap' ] && set_sym CONFIG_PACKAGE_luci-theme-bootstrap y
+          echo "✅ 主题: ${THEME_N}（未选中的 luci-theme-* 写 is not set）"
+          echo "THEME=${THEME_N}" >> "$GITHUB_ENV"
+
+          # 可选插件覆盖：白名单 = configs/optional-packages.txt + packages/ 本地包
+          OPT_LIST="$GITHUB_WORKSPACE/configs/optional-packages.txt"
+          if [ ! -f "$OPT_LIST" ]; then
+            echo "::error::缺 configs/optional-packages.txt（可选符号白名单）"; exit 1
+          fi
+          declare -A ALLOW=()
+          while IFS= read -r line; do
+            line="${line%%#*}"
+            name="$(printf '%s' "$line" | tr -d '[:space:]')"
+            if [ -n "$name" ]; then ALLOW["$name"]=1; fi
+          done < "$OPT_LIST"
+          LOCAL_PKGS="$GITHUB_WORKSPACE/packages"
+          if [ -d "$LOCAL_PKGS" ]; then
+            for d in "$LOCAL_PKGS"/*/; do
+              [ -f "${d}Makefile" ] || continue
+              p="$(basename "$d")"
+              ALLOW["$p"]=1
+              echo "ℹ 本地包加入白名单: $p"
+            done
+          fi
+          if [ "$PKG_CFG" != 'none' ]; then
+            UNKNOWN=0
+            while IFS= read -r sym; do
+              [ -n "$sym" ] || continue
+              key="${sym#CONFIG_PACKAGE_}"
+              if [ "$key" = "$sym" ]; then key="$sym"; fi
+              if [ -z "${ALLOW[$key]:-}" ] && [ -z "${ALLOW[$sym]:-}" ]; then
+                echo "::warning::${PKG_CFG} 里的 ${sym}=y 不在可选符号白名单（defconfig 可能剔除），请核对 configs/optional-packages.txt"
+                UNKNOWN=$((UNKNOWN + 1))
+              fi
+            done < <(grep -E '^CONFIG_[A-Za-z0-9_-]+=y' "$GITHUB_WORKSPACE/$PKG_CFG" | sed -E 's/=y.*//')
+            [ "$UNKNOWN" -eq 0 ] && echo "✅ ${PKG_CFG} 内 =y 符号均在白名单"
+          fi
+          if [ -n "${OPTIONAL_PACKAGES:-}" ]; then
+            REQ="$(printf '%s' "$OPTIONAL_PACKAGES" | tr ',;[:space:]' '\n' | sed '/^$/d')"
+            ON=0; OFF=0
+            while IFS= read -r item; do
+              [ -n "$item" ] || continue
+              val=y
+              case "$item" in
+                -*) item="${item#-}"; val=n ;;
+                +*) item="${item#+}" ;;
+              esac
+              case "$item" in
+                *=[yY]) item="${item%=*}" ;;
+                *=[nN]) item="${item%=*}"; val=n ;;
+              esac
+              if [ -z "${ALLOW[$item]:-}" ]; then
+                echo "::error::未知可选插件 '${item}'，请核对 configs/optional-packages.txt"; exit 1
+              fi
+              if [[ "$item" == CONFIG_* ]]; then sym="$item"; else sym="CONFIG_PACKAGE_${item}"; fi
+              set_sym "$sym" "$val"
+              if [ "$val" = 'y' ]; then ON=$((ON + 1)); else OFF=$((OFF + 1)); fi
+              echo "  ${val}: ${sym}"
+            done <<< "$REQ"
+            echo "✅ 可选插件: 开启 ${ON} 项 / 关闭 ${OFF} 项（白名单 configs/optional-packages.txt）"
+            echo "OPTIONAL_SUMMARY=开启${ON}/关闭${OFF}" >> "$GITHUB_ENV"
+          else
+            echo "ℹ 可选插件: 未指定，按 package_config 的设置"
+            echo "OPTIONAL_SUMMARY=未指定" >> "$GITHUB_ENV"
+          fi
+
+      # diy-part2.sh：ZWRT 只做时区（config_generate 默认值 + uci-defaults + zoneinfo-asia）。
+      # 必须早于 defconfig，否则写进 .config 的符号会被重新展开覆盖。
+      - name: Set timezone to China (diy-part2.sh)
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+          chmod +x "$GITHUB_WORKSPACE/$DIY_P2_SH"
+          FW_AUTHOR="$FW_AUTHOR" FW_BUILD_TIME="$FW_BUILD_TIME" FW_DESC_SUFFIX="$FW_DESC_SUFFIX" \
+            "$GITHUB_WORKSPACE/$DIY_P2_SH"
+
+      # 用 runner 预装的 Go/Rust 替代源码编译（prebuilt_host=true）。
+      # 必须在 defconfig 之前 —— 脚本写进 .config 的项要由 defconfig 展开。
+      # 全部软失败：ZWRT 不支持时只 warning，退回源码编译。
+      - name: Prepare host toolchain (Go / BPF / Python)
+        if: env.PREBUILT_HOST == 'true'
+        continue-on-error: true
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+          S="$GITHUB_WORKSPACE/scripts/prepare-build-host.sh"
+          [ -f "$S" ] || { echo "::warning::缺 $S，跳过 host 加速"; exit 0; }
+          dos2unix "$S" 2>/dev/null || true
+          bash "$S" "$BUILD_ROOT/openwrt"
+
+      - name: Prepare Rust toolchain (prebuilt)
+        if: env.PREBUILT_HOST == 'true'
+        continue-on-error: true
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+          S="$GITHUB_WORKSPACE/scripts/prepare-rust.sh"
+          [ -f "$S" ] || { echo "::warning::缺 $S，跳过 rust 预编译"; exit 0; }
+          dos2unix "$S" 2>/dev/null || true
+          bash "$S" "$BUILD_ROOT/openwrt"
+
+      # 唯一一次 defconfig（后续不再调用，避免写死的配置被重新展开剔除）。
+      # 缓存 key 在恢复之前就算完，配置怎么改都不会让缓存失效。
+      - name: Validate configuration
+        id: validate
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+
+          # ⚠ 不要 `make defconfig 2>&1 | tail -5`：退出码取的是 tail 的 0，失败被吞，
+          # 后面就会拿半展开的 .config 报「检查 feeds 是否完整」，方向全错。
+          S="$GITHUB_WORKSPACE/scripts/defconfig.sh"
+          [ -f "$S" ] || { echo "::error::缺 $S"; exit 1; }
+          dos2unix "$S" 2>/dev/null || true
+          bash "$S" "$PWD"
+
+          # ZWRT 版闭环校验（对应 758x 的 PON 关键包 / 状态插件 / 设备包 / 加密复核）：
+          #   ① 机型符号 + tmp/.targetinfo 的 Target-Profile
+          #   ② ZTE NPU 关键包（kmod-zte-npu / kmod-zte-fnoffload / zte-core / zx-sec-ctl …）
+          #   ③ DEVICE_PACKAGES 闭环（-pkg / pkg:variant / ~pkg / 显式 is not set 豁免）
+          #   ④ WiFi 分组与栈一致性  ⑤ 主题  ⑥ 可选包 diffconfig 复核  ⑦ ZFP 自检提示
+          V="$GITHUB_WORKSPACE/scripts/validate-config.sh"
+          [ -f "$V" ] || { echo "::error::缺 $V"; exit 1; }
+          dos2unix "$V" 2>/dev/null || true
+          bash "$V" "$PWD" "$PROFILE" "$CHIP" "$WIFI_GROUP" "$THEME" "$WIFI_STACK" "$PACKAGE_CONFIG_FILE"
+
+          echo "CONFIG_TARGET_BOARD=$(grep '^CONFIG_TARGET_BOARD=' .config | cut -d'"' -f2)"
+          echo "CONFIG_TARGET_SUBTARGET=$(grep '^CONFIG_TARGET_SUBTARGET=' .config | cut -d'"' -f2)"
+
+      # 补下工具链源码。make toolchain/install 不会自动补下载，
+      # dl 里缺 musl/gcc/binutils 时就是靠这一步（报 "Can't open dl/musl-*.tar.gz"）。
+      - name: Download toolchain sources
+        if: >-
+          env.IGNORE_CACHE == 'true'
+          || (steps.cache-restore.outputs.cache-matched-key == ''
+              && steps.release-restore.outputs.restored != 'true')
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+
+          for i in 1 2 3; do
+            echo "===== 第 $i 次尝试: tools/toolchain download ====="
+            if make tools/download toolchain/download -j8; then
+              echo "✅ 下载完成"
+              break
+            fi
+            echo "::warning::第 $i 次下载失败，5 秒后重试"
+            sleep 5
+          done
+
+          # 清理下载失败残留的小文件，否则解压时报 "does not look like a tar archive"
+          echo "--- 清理损坏的下载包 ---"
+          find dl -size -1024c -type f -exec ls -l {} \; 2>/dev/null
+          find dl -size -1024c -type f -exec rm -f {} \; 2>/dev/null
+
+          echo "dl 目录共 $(ls -1 dl 2>/dev/null | wc -l) 个文件"
+          ls -lh dl 2>/dev/null | head -20
+
+          # 工具链三大件强校验，缺了直接失败，别等到解压时才报
+          MISS=""
+          for pat in "musl-*.tar.gz" "gcc-*" "binutils-*"; do
+            if ! ls dl/$pat >/dev/null 2>&1; then
+              MISS="$MISS $pat"
+            fi
+          done
+          if [ -n "$MISS" ]; then
+            echo "::error::工具链源码缺失:$MISS 请检查网络或 dl 缓存"
+            exit 1
+          fi
+          echo "✅ 工具链源码校验通过"
+
+      # 只有缓存没给出工具链时才编。判据是 cache-matched-key 命中与否，
+      # 别改回「比指纹」—— 两端算不齐就永远是冷编译，没有自愈路径。
+      - name: Build tools & toolchain
+        id: toolchain
+        if: >-
+          env.IGNORE_CACHE == 'true'
+          || (steps.cache-restore.outputs.cache-matched-key == ''
+              && steps.release-restore.outputs.restored != 'true')
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+
+          make tools/install -j"$(nproc)" || make tools/install -j1 V=s || {
+            echo "::error::tools 编译失败"; exit 1; }
+          make toolchain/install -j"$(nproc)" || make toolchain/install -j1 V=s || {
+            echo "::error::toolchain 编译失败"; exit 1; }
+
+          # 让后续 make 认账只需写 tmp/.build。
+          # ⚠ 别 touch tools/stamp-compile：那是 make 变量不是文件，
+          # 造同名空文件会让 timestamp.pl 判定源码变了，白重编 +26 分钟。
+          mkdir -p tmp && echo 1 > tmp/.build
+
+      # host 侧 go/rust 从源码编（prebuilt_host=false）。
+      # golang/rust 是 package 不是 tools，只在 package/compile 里被带出来，
+      # toolchain-only 这趟因此建不全缓存。只能写 host/compile，没有 host/install。
+      - name: Build host go/rust from source
+        id: host-src
+        if: >-
+          env.PREBUILT_HOST != 'true'
+          && (env.IGNORE_CACHE == 'true'
+              || (steps.cache-restore.outputs.cache-matched-key == ''
+                  && steps.release-restore.outputs.restored != 'true'))
+        timeout-minutes: 200
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+          JOBS=$(nproc)
+
+          for p in golang-bootstrap golang rust; do
+            # ⚠ 必须 -L：package/feeds/packages/* 是符号链接，find 默认不跟随
+            rel=$(find -L package -maxdepth 4 -type d -name "$p" 2>/dev/null | head -1)
+            [ -z "$rel" ] && { echo "::warning::树里没有 $p，跳过"; continue; }
+
+            echo "===== make $rel/host/compile ====="
+            make "$rel/download" >/dev/null 2>&1 || true
+            # 不加 V=s：golang bootstrap 有 9000+ 个包，会刷上万行日志
+            make "$rel/host/compile" -j"$JOBS" || make "$rel/host/compile" -j1 V=s || \
+              echo "::warning::$p host 编译失败（其余继续）"
+
+            # 落地校验：make 返回 0 不等于真编出了东西
+            case "$p" in rust) BIN=rustc ;; *) BIN=go ;; esac
+            HITS=$(find staging_dir -path "*/bin/$BIN" \( -type f -o -type l \) 2>/dev/null)
+            if [ -z "$HITS" ]; then
+              echo "::warning::$p: make 返回 0，但 staging_dir 里没有 $BIN"
+              echo "::warning::$p: 常见原因 —— 包没有 HostBuild / target 名对不上"
+            else
+              echo "✅ $p 产物已就位: $(printf '%s' "$HITS" | head -1)"
+              # 源码模式不该有符号链接指向 runner；有就说明上一轮是 prebuilt
+              while IFS= read -r f; do
+                [ -e "$f" ] || echo "::warning::$p: $f 是悬空符号链接（缓存模式串了？）"
+              done <<< "$HITS"
+            fi
+          done
+
+          # ★ 立刻冻一次 build_dir 戳：后面还有最长 200 分钟的编译，超时就没戳了
+          bash "$GITHUB_WORKSPACE/scripts/zwrt-cache.sh" freeze "$CACHE_ROOT" || true
+
+      # 工具链一编完就存一次，别等编译结束（超时被 cancel 就白编）。
+      # ⚠ key 必须带 -early：一个 key 只能存一次，同 key 会把完整版挡在门外。
+      - name: Save build cache (right after toolchain)
+        id: save-early
+        # ⚠ 不能用 success()：后面 go/rust 最长 200 分钟，一失败就丢工具链 —— 用 !cancelled()
+        if: >-
+          (!cancelled())
+          && steps.toolchain.outcome == 'success'
+          && steps.cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          key: ${{ steps.cache-key.outputs.key }}-early
+          path: |
+            ${{ env.CACHE_ROOT }}/.ccache
+            ${{ env.CACHE_ROOT }}/staging_dir/host*
+            ${{ env.CACHE_ROOT }}/staging_dir/tool*
+
+      - name: Cache decision
+        run: |
+          HIT='${{ steps.cache-restore.outputs.cache-hit }}'
+          MATCHED='${{ steps.cache-restore.outputs.cache-matched-key }}'
+          REL='${{ steps.release-restore.outputs.restored }}'
+          RELKEY='${{ steps.release-restore.outputs.restored_key }}'
+          KEY='${{ steps.cache-key.outputs.key }}'
+          if [ "${IGNORE_CACHE}" = "true" ]; then
+            DECISION="ignore_cache=true，按要求跳过恢复、强制重编"
+          elif [ -n "$MATCHED" ] && [ "$HIT" = "true" ]; then
+            DECISION="actions/cache 精确命中，工具链一步没编"
+          elif [ -n "$MATCHED" ]; then
+            DECISION="actions/cache 前缀回退命中上一代，工具链没编；本次存新一代"
+          elif [ "$REL" = "true" ] && [ "$RELKEY" = "$KEY" ]; then
+            DECISION="从 Release 备份恢复，且就是当前提交那一份 —— tools/toolchain 一步没编；但 host go/rust 与 build_dir 戳本轮仍会产出，结束时会存回去"
+          elif [ "$REL" = "true" ]; then
+            DECISION="从 Release 备份恢复的是旧代，工具链需补编；本次回填快通道"
+          else
+            DECISION="两条通道都没有，冷编译（本次会同时存两处）"
+          fi
+
+          {
+            echo "### 构建缓存"
+            echo ""
+            echo "- 决定：${DECISION}"
+            echo "- key：\`${{ steps.cache-key.outputs.key }}\`"
+            if [ -n "$MATCHED" ]; then echo "- actions/cache 恢复自：\`${MATCHED}\`"; fi
+            if [ "$REL" = "true" ]; then echo "- Release 备份：已恢复（\`${RELKEY}\`）"; fi
+            echo "- 编译工具链：$([ "${{ steps.toolchain.outcome }}" = "skipped" ] && echo '否（缓存已给出）' || echo '是')"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "key      : ${{ steps.cache-key.outputs.key }}"
+          echo "命中     : ${HIT:-false} / matched=${MATCHED:-none} / release=${REL:-false}"
+          echo "编译工具链: ${{ steps.toolchain.outcome }}"
+
+      # ccache 补装（USE_CCACHE=true）。缓存命中时 tools/install 被跳过，
+      # 若那份缓存没开过 ccache，rules.mk 的 TARGET_CC 会 Error 127。
+      - name: Setup ccache (opt-in)
+        if: env.USE_CCACHE == 'true'
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+
+          # 不跑 defconfig：rules.mk 直接读 .config 的 CONFIG_CCACHE
+          sed -i '/^CONFIG_CCACHE=/d; /^# CONFIG_CCACHE is not set/d' .config
+          echo 'CONFIG_CCACHE=y' >> .config
+
+          # 2) 缺二进制就补装（ccache 依赖 xxhash → cmake，首次会多花几分钟）
+          if [ ! -x staging_dir/host/bin/ccache ]; then
+            echo "ccache 缺失，补装 tools/ccache ..."
+            if ! make tools/ccache/install -j"$(nproc)"; then
+              echo "::warning::tools/ccache 安装失败，自动关闭 ccache 继续编译"
+              sed -i 's/^CONFIG_CCACHE=y/# CONFIG_CCACHE is not set/' .config
+            fi
+          fi
+
+          # 3) 最终确认：仍然不可用就彻底关掉，避免 Error 127
+          if ! grep -q '^CONFIG_CCACHE=y' .config; then
+            echo "ccache: 已关闭"
+          elif [ -x staging_dir/host/bin/ccache ]; then
+            echo "ccache: 已启用 ($(staging_dir/host/bin/ccache --version | head -1))"
+          else
+            echo "::warning::ccache 二进制仍缺失，强制关闭"
+            sed -i 's/^CONFIG_CCACHE=y/# CONFIG_CCACHE is not set/' .config
+          fi
+
+      - name: SSH connection to Actions
+        uses: mxschmitt/action-tmate@v3
+        # 原条件 contains(event.action,'ssh') 对 workflow_dispatch 永假；保留 owner 校验
+        if: >-
+          github.event.inputs.ssh == 'true'
+          && github.actor == github.repository_owner
+
+      - name: Download packages
+        id: package
+        if: env.BUILD_SCOPE != 'toolchain-only'
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+
+          # 三次都失败必须退出：以前默默继续，下载不全拖到编译期报不相干的错
+          OK=0
+          for i in 1 2 3; do
+            echo "===== 第 $i 次尝试: make download ====="
+            if make download -j8; then OK=1; break; fi
+            echo "::warning::第 $i 次 make download 失败，5 秒后重试"
+            sleep 5
+          done
+
+          # 清理下载失败残留的小文件
+          find dl -size -1024c -type f -exec ls -l {} \; 2>/dev/null
+          find dl -size -1024c -type f -exec rm -f {} \; 2>/dev/null
+          echo "dl 目录共 $(ls -1 dl 2>/dev/null | wc -l) 个文件"
+
+          if [ "$OK" -ne 1 ]; then
+            echo "::error::make download 连试 3 次仍失败 —— 先修下载，别往下编"
+            echo "::error::继续编译只会在几十分钟后给出更难懂的错（cargo 缺 crate / 解压失败等）"
+            echo "::error::排查：在上面 make download 输出里搜 'ERROR:' 或 'failed to download'"
+            exit 1
+          fi
+          echo "dl 目录共 $(ls -1 dl 2>/dev/null | wc -l) 个文件"
+
+      # 存 dl 缓存必须放在编译之前：350 分钟到点被 cancel，后面 always() 也来不及。
+      # ⚠ 只在 make download 真成功时存，否则残缺 dl 会占掉本周的 key。
+      - name: Save dl cache
+        if: >-
+          success()
+          && env.USE_DL_CACHE == 'true'
+          && steps.dl-restore.outputs.cache-hit != 'true'
+          && steps.package.outcome == 'success'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          key: zwrt-dl-${{ env.SOURCE_SLUG }}-${{ env.REPO_BRANCH }}-${{ steps.resolve.outputs.week }}
+          path: /workdir/openwrt/dl
+
+      # 固件编译。并发按可用内存算（每个 cc1 约 1.5~2G），-j8 在 16G runner 上易 OOM
+      - name: Compile the firmware
+        id: compile
+        if: env.BUILD_SCOPE != 'toolchain-only'
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+
+          # 编译前硬复核（新 Rust 布局）：include/rust-values.mk 的 CARGO 可能指向
+          # staging_dir/host/bin 或 staging_dir/target-*/host/bin；缓存命中时
+          # tools/install 被跳过、prepare-rust.sh 又可能软失败，任一入口不可执行
+          # 都会让 Rust 包在 35 分钟后以 Error 127 收场。这里 2 秒补齐/报错。
+          S="$GITHUB_WORKSPACE/scripts/ensure-rust-links.sh"
+          if [ -f include/rust-package.mk ] && [ -f "$S" ]; then
+            mkdir -p "$GITHUB_WORKSPACE/build-logs"
+            dos2unix "$S" 2>/dev/null || true
+            bash "$S" "$BUILD_ROOT/openwrt" || {
+              echo "::error::Rust 入口复核未通过，提前终止（避免编到 Rust 包才报 Error 127）"
+              exit 1
+            }
+          fi
+          # 可用内存(MiB) / 2GiB 每 job，下限 1、上限 nproc
+          JOBS=$(awk -v p="$(nproc)" '/^MemAvailable:/{m=int($2/2097152)+1} END{print m<p?m:p}' /proc/meminfo)
+          JOBS=$(( JOBS < 1 ? 1 : JOBS ))
+          echo "开始编译 (${JOBS} 线程) / 机型: ${PROFILE} / 芯片: ${CHIP} / WiFi: ${WIFI_GROUP}/${WIFI_STACK}"
+          df -hT /
+
+          # 失败留证据：subdir.mk 会把子目录失败折叠成一行
+          #   ERROR: target/linux failed to build.  ← 这是包装，不是原因。
+          # 全程 tee 到 build-logs/build.log；失败后聚合 ERROR 行，必要时单独重跑
+          # target/linux/install（几十秒）把这层的真错误逼出来。
+          LOGDIR="$GITHUB_WORKSPACE/build-logs"
+          mkdir -p "$LOGDIR"
+          : > "$LOGDIR/build.log"
+
+          set -o pipefail
+          try_build() {                     # $1=轮次名, 其余=make 参数
+            local tag="$1"; shift
+            echo "::group::make $* [$tag]"
+            make "$@" 2>&1 | tee -a "$LOGDIR/build.log"
+            local rc=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            echo "[$tag] make $* -> rc=${rc}"
+            return "$rc"
+          }
+
+          OK=0
+          if try_build "j${JOBS}" -j"${JOBS}"; then
+            echo "多线程编译成功"; OK=1
+          else
+            # subdir.mk 把真错误折叠成 `ERROR: <子目录> failed to build.`。
+            # 整棵树 -j1 / -j1 V=s 重试两遍对确定性编译错误毫无帮助，却要再烧
+            # 几十分钟。直接从这行取出出错的子目录，只重跑它（V=s，几秒）。
+            # 并行 -jN 下多个子目录会同时失败，最后打印的往往是下游的
+            # target/linux；真因通常是最早那条（package/install / package/xxx）。
+            # 取首条用于定位，同时把全部列出来，避免把下游症状当成根因。
+            FAILED_SUBS=$(grep -oE 'ERROR: [^ ]+ failed to build' "$LOGDIR/build.log" \
+              | sed 's/^ERROR: //; s/ failed to build$//' | awk '!seen[$0]++' || true)
+            if [ -n "$FAILED_SUBS" ]; then
+              echo "所有失败子目录（按出现顺序）:"
+              printf '  %s\n' "$FAILED_SUBS"
+            fi
+            FAILED_SUB=$(printf '%s\n' "$FAILED_SUBS" | grep -v '^$' | head -1 || true)
+            case "$FAILED_SUB" in
+              target/linux) VERBOSE_TARGET="target/linux/install" ;;
+              package/*)    VERBOSE_TARGET="$FAILED_SUB/compile" ;;
+              *)            VERBOSE_TARGET="" ;;
+            esac
+
+            if [ -n "$VERBOSE_TARGET" ]; then
+              echo "::group::单独重跑 $VERBOSE_TARGET（V=s，取真错误）"
+              make -j1 V=s "$VERBOSE_TARGET" >> "$LOGDIR/build.log" 2>&1 || true
+              tail -60 "$LOGDIR/build.log" || true
+              echo "::endgroup::"
+            else
+              # 没解析出子目录：可能是 OOM / 被 kill / 并发竞态，保留全树重试
+              echo "::warning::没解析出失败子目录（'$FAILED_SUB'），保留 -j1 / V=s 重试"
+              if try_build "j1" -j1; then
+                echo "单线程编译成功"; OK=1
+              elif try_build "verbose" -j1 V=s; then
+                echo "单线程详细日志编译成功"; OK=1
+              fi
+            fi
+          fi
+
+          if [ "$OK" -ne 1 ]; then
+            cp -f "$LOGDIR/build.log" "$LOGDIR/failure.log" 2>/dev/null || true
+
+            # -jN 非 verbose 时 build.log 里只有一行
+            #   ERROR: target/linux failed to build.
+            # 每个子目录的完整输出被 tee 到 openwrt/logs/（rules.mk 的
+            # BUILD_LOG_DIR，CONFIG_BUILD_LOG 默认开），失败还会写 error.txt。
+            # 真错在那里，不带走就只能靠猜。
+            FIRST_FAIL=$(printf '%s\n' "${FAILED_SUBS:-}" | grep -v '^$' | head -1 || true)
+            WLOGS="$BUILD_ROOT/openwrt/logs"
+            if [ -d "$WLOGS" ]; then
+              WLOG_DEST="$LOGDIR/openwrt-logs"
+              mkdir -p "$WLOG_DEST" 2>/dev/null || true
+              while IFS= read -r wf; do
+                [ -n "$wf" ] || continue
+                wrel="${wf#"$WLOGS"/}"
+                mkdir -p "$WLOG_DEST/$(dirname "$wrel")" 2>/dev/null || true
+                cp -f "$wf" "$WLOG_DEST/$wrel" 2>/dev/null || true
+              done <<< "$(find "$WLOGS" -name error.txt -type f 2>/dev/null || true)"
+              # 首个失败子目录的 compile.txt 才是完整上下文；其余子目录太大，不带
+              if [ -n "$FIRST_FAIL" ] && [ -d "$WLOGS/$FIRST_FAIL" ]; then
+                mkdir -p "$WLOG_DEST/$FIRST_FAIL" 2>/dev/null || true
+                cp -f "$WLOGS/$FIRST_FAIL/"*.txt "$WLOG_DEST/$FIRST_FAIL/" 2>/dev/null || true
+              fi
+              echo "已收集 OpenWrt 子目录日志（首个失败子目录: ${FIRST_FAIL:-未知}）:"
+              find "$WLOG_DEST" -type f -printf '  %p (%s B)\n' 2>/dev/null | head -20 || true
+            fi
+
+            echo "::group::失败定位 —— 真实错误行"
+            echo "---- 最早 40 条错误行（真因常在这里，别只翻末尾）----"
+            grep -nE "(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big|not found|apk|Collected errors" \
+              "$LOGDIR/build.log" | head -40 || echo "(没匹配到 ERROR/Error 行，见下面上下文)"
+            echo "---- 最后 40 条错误行 ----"
+            grep -nE "(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big|not found|apk|Collected errors" \
+              "$LOGDIR/build.log" | tail -40 || true
+            echo "---- 最后 40 行 ----"
+            tail -40 "$LOGDIR/build.log" || true
+            echo "::endgroup::"
+
+            # rootfs 由 package/install 生成。world 的顺序是
+            #   target/compile → package/compile → package/install → target/install
+            # 内核那步挂了的话包阶段根本没开始，rootfs 当然不存在 —— 这时
+            # "Cannot open root-*" / "Cannot stat source directory" 只是
+            # initramfs / squashfs 的下游报错，补跑 package/install 毫无意义。
+            ROOTDIR="$(ls -d build_dir/target-*/root-* 2>/dev/null | head -1 || true)"
+            PKG_OUT="$(ls -d bin/packages/*/* 2>/dev/null | head -1 || true)"
+            if [ -z "$ROOTDIR" ] || [ ! -d "$ROOTDIR" ] || [ -z "$PKG_OUT" ]; then
+              echo "::error::rootfs/bin-packages 缺失：rootfs=${ROOTDIR:-无} / bin/packages=${PKG_OUT:-无}"
+              if [ "$FIRST_FAIL" = "target/linux" ]; then
+                echo "::error::首个失败子目录是 target/linux（内核）—— 包阶段没开始，"
+                echo "::error::rootfs 缺失是下游症状，别被 'Cannot open root-*' 带偏，"
+                echo "::error::也别去补跑 package/install。真错看下面的 install.log / openwrt-logs。"
+              else
+                echo "::group::补跑 package/compile + package/install（建 rootfs，取首错）"
+                # ⚠ package/install 不依赖 package/compile；host 端 apk 由
+                #   package/system/apk/host/compile 产出（属 package/compile），
+                #   所以单独 make package/install 必报
+                #   staging_dir/host/bin/apk: No such file or directory —— 那是假错误。
+                make -j1 V=s package/compile package/install > "$LOGDIR/package-install.log" 2>&1 || true
+                grep -nE -B2 -A20 "ERROR|error:|\*\*\* |unable to select|no such package|Collected errors|apk " \
+                  "$LOGDIR/package-install.log" | head -150 || true
+                echo "---- package-install.log 末尾 60 行 ----"
+                tail -60 "$LOGDIR/package-install.log" || true
+                echo "::endgroup::"
+                ROOTDIR="$(ls -d build_dir/target-*/root-* 2>/dev/null | head -1 || true)"
+                PKG_OUT="$(ls -d bin/packages/*/* 2>/dev/null | head -1 || true)"
+                if [ -d "$ROOTDIR" ]; then
+                  echo "✅ package/install 补跑后 rootfs 已建立: $ROOTDIR"
+                else
+                  echo "::error::package/install 补跑后 rootfs 仍未建立 —— 按上面的首错修"
+                fi
+              fi
+            fi
+
+            if grep -qE "target/linux.*failed to build" "$LOGDIR/build.log"; then
+              echo "::group::单独重跑 target/linux install（下游层；若报 root-* 缺失，真因见上面的 package-install.log）"
+              # ⚠ 不能写 `make -C target/linux install`：TOPDIR/INCLUDE_DIR 由父 make
+              # 传下去，单独调用会把 include 拼成 /default-packages.mk（假错误）。
+              make -j1 V=s target/linux/install > "$LOGDIR/install.log" 2>&1 || true
+              grep -nE -B2 -A20 "ERROR|error:|\*\*\* |unable to select|no such package" \
+                "$LOGDIR/install.log" | head -150 || true
+              echo "---- install.log 末尾 60 行 ----"
+              tail -60 "$LOGDIR/install.log" || true
+              if grep -q "default-packages.mk" "$LOGDIR/install.log"; then
+                echo "::error::连顶层发起都缺 include/default-packages.mk —— 源码树不完整，"
+                echo "不是 TOPDIR 问题，检查 clone 是否 --depth=1 拉全、include/ 是否被覆盖"
+              fi
+              echo "::endgroup::"
+
+              # =y 只代表要编，不代表编出来了；apk 路径不过滤缺包，缺一个就硬失败
+              echo "::group::DEVICE_PACKAGES ↔ .apk 对账"
+              DEVPKGS=$(awk -v p="DEVICE_${PROFILE}" '
+                $0 == "Target-Profile: " p { f = 1; next }
+                f && /^Target-Profile-Packages:/ { sub(/^Target-Profile-Packages:[ \t]*/, ""); print; exit }
+              ' tmp/.targetinfo 2>/dev/null)
+              if [ -z "$DEVPKGS" ]; then
+                echo "tmp/.targetinfo 里没有 DEVICE_${PROFILE} 的包列表（元数据没生成？）"
+              elif [ -z "$ROOTDIR" ] || [ ! -d "$ROOTDIR" ] || [ -z "$PKG_OUT" ]; then
+                # 包阶段整体没跑完时，对账必然全红（N 个包一起"没 .apk"），
+                # 那不是「各自 KCONFIG 没开」，别把排查方向指错。
+                echo "::error::包阶段整体没有产出（rootfs / bin/packages 缺失），逐包对账无意义。"
+                if [ "$FIRST_FAIL" = "target/linux" ]; then
+                  echo "::error::首个失败子目录是 target/linux（内核），包阶段尚未开始 —— 先修内核再谈缺包。"
+                else
+                  echo "::error::这不是 N 个包各自 KCONFIG 没开；先看 package-install.log 的首错。"
+                  echo "::error::最常见：apk 组装 rootfs 时删除一个未编出的包（DEVICE_PACKAGES 的 -pkg 减项），"
+                  echo "::error::        用 optional_packages 输入补 CONFIG_PACKAGE_<包>=y 让包编出来即可。"
+                fi
+              else
+                MISSING=""; N=0
+                for p in $DEVPKGS; do
+                  case "$p" in -*) continue ;; esac
+                  p=${p%%:*}
+                  N=$(( N + 1 ))
+                  if ! ls bin/packages/*/*/"$p"-*.apk >/dev/null 2>&1 && \
+                     ! ls bin/targets/*/*/packages/"$p"-*.apk >/dev/null 2>&1; then
+                    MISSING="$MISSING $p"
+                  fi
+                done
+                if [ -n "$MISSING" ]; then
+                  echo "::error::DEVICE_PACKAGES 共 ${N} 个，以下包没有生成 .apk:$MISSING"
+                  echo "→ 这些包要么内核 KCONFIG 没开（KernelPackage 生成空包/不生成），"
+                  echo "  要么被 feeds 移除；先把 .config 里 CONFIG_PACKAGE_<pkg> 和"
+                  echo "  CONFIG_<KCONFIG> 对上，再重编 target/linux。"
+                else
+                  echo "✅ ${N} 个 DEVICE_PACKAGES 全部有 .apk —— 失败不在这条链上"
+                fi
+              fi
+              echo "::endgroup::"
+            fi
+
+            echo "::error::编译失败 —— 真实错误行见本页 Annotations 与 Summary；完整日志见 artifact build-logs-${DEVICE_NAME}-${GITHUB_RUN_ID}"
+            exit 1
+          fi
+
+          df -hT /
+          echo "status=success" >> "$GITHUB_OUTPUT"
+          echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
+
+          # 再冻一次：target 阶段顺带编出的 host 包（python3 等）只有这时才有戳
+          bash "$GITHUB_WORKSPACE/scripts/zwrt-cache.sh" freeze "$CACHE_ROOT" || true
+
+      # 独立成步、条件写 failure()：只在 if 里写 `steps.x.outcome == 'failure'` 会被
+      # 隐式加上 success()，编译一失败本步直接 skipped —— 日志、注解、Summary 全丢。
+      - name: Report build failure
+        if: failure()
+        continue-on-error: true
+        run: |
+          LOG="$GITHUB_WORKSPACE/build-logs/build.log"
+          if [ ! -f "$LOG" ]; then
+            echo "没有 build-log（失败发生在编译之前），跳过诊断"
+            echo "::error::构建失败，但没有编译日志 —— 看上方失败步骤的输出"
+            exit 0
+          fi
+
+          # 注解：run 页面首屏就能看到，不用登录、不用下载 artifact。
+          # 单步最多 10 条 error 注解，这里只发 4 条，多的会被 GitHub 丢掉。
+          # build.log 在 -jN 下只剩一行 "ERROR: target/linux failed to build."，
+          # 真错在 openwrt-logs/<subdir>/compile.txt（编译步骤失败时已收集）。
+          KLOG=$(find "$GITHUB_WORKSPACE/build-logs/openwrt-logs" -name 'compile.txt' -size +0c -print 2>/dev/null | head -1 || true)
+          ERRS=$(grep -nE '(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big' \
+                   "$LOG" | tail -20 | tr -d '\r' || true)
+          if [ -n "${KLOG:-}" ] && [ -f "$KLOG" ]; then
+            # 先抓「一眼就是根因」的特征行（kconfig EOF / OOM / 缺文件），
+            # 再补最后几条通用 error —— 只取末尾会被 *** Error 1 这类包装行占满。
+            KROOT=$(grep -nE '(Error in reading or end of file|Restart config|No space left on device|Killed|Cannot open .*root-|undefined reference to)' \
+                      "$KLOG" | head -3 | tr -d '\r' || true)
+            KGENERIC=$(grep -nE '(error:|Error [0-9]+|\*\*\* )' "$KLOG" | tail -3 | tr -d '\r' || true)
+            if [ -n "$KROOT$KGENERIC" ]; then
+              # KROOT 放最后：注解只保留末尾 4 条，先让根因特征行活下来
+              ERRS=$(printf '%s\n%s\n%s' "$ERRS" "$KGENERIC" "$KROOT")
+            fi
+          fi
+          if [ -n "$ERRS" ]; then
+            # 只发最后 4 条：越靠后越接近根因，前面的多半是包装层
+            while IFS= read -r l; do
+              [ -n "$l" ] || continue
+              # % 是 workflow command 的转义符，不转义会把注解吃掉
+              echo "::error::$(printf '%s' "$l" | sed 's/%/%25/g' | cut -c1-300)"
+            done <<< "$(tail -4 <<< "$ERRS")"
+          else
+            echo "::error::没匹配到 ERROR/Error 行，见 Summary 里的日志末尾"
+          fi
+
+          {
+            echo "## ❌ 编译失败：\`${DEVICE_NAME}\`"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| run | [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |"
+            echo "| profile | \`${PROFILE}\` |"
+            echo "| chip / subtarget | \`${CHIP}\` / \`${SUBTARGET}\` |"
+            echo "| WiFi | \`${WIFI_GROUP}\` / \`${WIFI_STACK}\` |"
+            echo "| artifact | \`build-logs-${DEVICE_NAME}-${GITHUB_RUN_ID}\` ← run 页面最底部 **Artifacts** 区，保留 14 天 |"
+            echo ""
+            echo "### 真实错误行"
+            echo '```text'
+            echo "${ERRS:-（没匹配到 ERROR/Error 行，看下面末尾）}"
+            echo '```'
+            echo ""
+            echo "### build.log 末尾 40 行"
+            echo '```text'
+            tail -40 "$LOG" | tr -d '\r'
+            echo '```'
+            if [ -n "${KROOT:-}" ]; then
+              echo ""
+              echo "### 子目录日志里的关键行（kconfig 追问 / OOM / 缺文件）"
+              echo '```text'
+              printf '%s\n' "$KROOT"
+              echo '```'
+            fi
+            if [ -n "${KLOG:-}" ] && [ -f "${KLOG:-}" ]; then
+              echo ""
+              echo "### 子目录编译日志末尾 40 行 —— 真错通常在这里"
+              echo '```text'
+              tail -40 "$KLOG" | tr -d '\r'
+              echo '```'
+            fi
+            if [ -f "$GITHUB_WORKSPACE/build-logs/install.log" ]; then
+              echo ""
+              echo "### install.log（target/linux 单独重跑）末尾 60 行"
+              echo '```text'
+              tail -60 "$GITHUB_WORKSPACE/build-logs/install.log" | tr -d '\r'
+              echo '```'
+            fi
+            if [ -f "$GITHUB_WORKSPACE/build-logs/rust-toolchain.txt" ]; then
+              echo ""
+              echo "### Rust 工具链（prepare-rust 报告）"
+              echo '```text'
+              tail -40 "$GITHUB_WORKSPACE/build-logs/rust-toolchain.txt" | tr -d '\r'
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 失败时带回日志：网页日志会截断，落成 artifact 才能 grep
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v5
+        continue-on-error: true
+        with:
+          name: build-logs-${{ env.DEVICE_NAME }}-${{ github.run_id }}
+          path: ${{ github.workspace }}/build-logs
+          if-no-files-found: warn
+          retention-days: 14
+
+      # 存新一代缓存。success() + cache-hit != true + 编译成功，三条都要。
+      # 不看 Release 是否已有同 key：Release 可覆盖，缓存不能，内容可能刚补全。
+      - name: Save build cache
+        if: >-
+          success()
+          && steps.cache-restore.outputs.cache-hit != 'true'
+          && (steps.compile.outcome == 'success' || steps.toolchain.outcome == 'success')
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          key: ${{ steps.cache-key.outputs.key }}
+          path: |
+            ${{ env.CACHE_ROOT }}/.ccache
+            ${{ env.CACHE_ROOT }}/staging_dir/host*
+            ${{ env.CACHE_ROOT }}/staging_dir/tool*
+
+      # 同一份内容换个介质存到 Release（缓存 7 天回收，Release 永久）。先传后删
+      - name: Save cache to Release backup
+        # 所有机型共用同一前缀（zx279133），只让首个 job 传，避免并发 --clobber 互相覆盖
+        if: >-
+          env.RELEASE_BACKUP == 'true'
+          && success()
+          && matrix.first == 'true'
+          && steps.cache-restore.outputs.cache-hit != 'true'
+          && (steps.compile.outcome == 'success' || steps.toolchain.outcome == 'success')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd "$CACHE_ROOT"
+          KEY="${{ steps.cache-key.outputs.key }}"
+          PREFIX="${{ steps.cache-key.outputs.prefix }}"
+          TARBALL="${KEY}.tzst"
+
+          # .ccache 没启用时会是空目录，tar 里只有 staging_dir 两个大件
+          which zstd >/dev/null 2>&1 || sudo -E apt-get -yqq install zstd >/dev/null 2>&1 || true
+
+          if ! bash "$GITHUB_WORKSPACE/scripts/zwrt-cache.sh" pack "$CACHE_ROOT" "$CACHE_ROOT/$TARBALL"; then
+            echo "::warning::打包失败，跳过 Release 备份"
+            exit 0
+          fi
+
+          SZ=$(stat -c%s "$TARBALL")
+          if [ "$SZ" -gt 2000000000 ]; then
+            echo "::warning::${SZ} 字节超过 Release 单文件 2 GiB 上限，跳过备份；actions/cache 那条通道仍然有效"
+            rm -f "$TARBALL"; exit 0
+          fi
+
+          if ! gh release view "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" \
+              --title "Build Cache Backup" \
+              --notes "ZWRT 整体构建缓存（staging_dir/host* + tool* + .ccache）的长期备份，由 build-zwrt / Build-ZWRT-all / warm-cache 自动维护，请勿手动删除。" \
+              --latest=false || true
+          fi
+
+          echo "上传 $TARBALL ($(( SZ / 1048576 )) MB)"
+          gh release upload "$CACHE_RELEASE" "$TARBALL" --repo "$GITHUB_REPOSITORY" --clobber
+
+          # 同前缀的其它代已经没有用了（前缀回退只会取最新那份）
+          gh release view "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" \
+            --json assets -q '.assets[] | "\(.createdAt) \(.name)"' 2>/dev/null \
+            | grep " ${PREFIX}-" | awk '{print $2}' | grep -vx "$TARBALL" \
+            | while read -r old; do
+                echo "删除旧备份: $old"
+                gh release delete-asset "$CACHE_RELEASE" "$old" --repo "$GITHUB_REPOSITORY" -y 2>/dev/null || true
+              done
+
+          rm -f "$TARBALL"
+
+      - name: Check space usage
+        if: (!cancelled())
+        run: df -hT
+
+      - name: Upload bin directory
+        uses: actions/upload-artifact@v5
+        if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
+        with:
+          name: OpenWrt_bin_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+          # 必须绝对路径：bin 是指向 /workdir 的符号链接，upload-artifact 遍历符号链接不可靠
+          path: ${{ env.BUILD_ROOT }}/openwrt/bin
+
+      # ZWRT 产物固定落在 bin/targets/zte/<subtarget>/（ZX279132 机型的文件也在这里，
+      # 只是文件名带 zx279132- 前缀）；只删 packages/，保留 profiles.json / sha256sums / itb。
+      - name: Organize files
+        id: organize
+        if: env.UPLOAD_FIRMWARE == 'true' && steps.compile.outputs.status == 'success'
+        run: |
+          FW_DIR="$BUILD_ROOT/openwrt/bin/targets/zte/${SUBTARGET}"
+          if [ ! -d "$FW_DIR" ]; then
+            echo "::error::未找到产物目录 $FW_DIR（构建成功但没有输出？）"
+            find "$BUILD_ROOT/openwrt/bin" -maxdepth 3 -type d 2>/dev/null | head -20 || true
+            exit 1
+          fi
+          cd "$FW_DIR"
+          rm -rf packages
+          echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
+          echo "status=success" >> "$GITHUB_OUTPUT"
+          echo "产物目录: $PWD"
+          ls -lh
+
+      # 只给主固件加时间戳：*-squashfs-sysupgrade.bin / *.itb → 末尾追加 _YYYY-MM-DD_HHMMSS(Shanghai)，
+      # 并同步 profiles.json 的 name/sha256 与重算 sha256sums（逻辑见 scripts/stamp-firmware.sh）。
+      # 冒号会让 upload-artifact 整包失败；initramfs.itb 保持原名。
+      - name: Stamp firmware filenames with build time
+        id: stamp
+        if: steps.organize.outputs.status == 'success' && env.FW_TS_NAME == 'true'
+        run: |
+          S="$GITHUB_WORKSPACE/scripts/stamp-firmware.sh"
+          [ -f "$S" ] || { echo "::error::缺 $S"; exit 1; }
+          dos2unix "$S" 2>/dev/null || true
+          chmod +x "$S"
+          bash "$S" "$FIRMWARE"
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      - name: Upload firmware directory
+        uses: actions/upload-artifact@v5
+        if: steps.organize.outputs.status == 'success'
+        with:
+          name: OpenWrt_firmware_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+          path: ${{ env.FIRMWARE }}
+
+      - name: Delete workflow runs
+        # 全局删 run，矩阵一起跑只会互相撞 API 限流，交给第一个 job
+        if: steps.compile.outputs.status == 'success' && matrix.first == 'true'
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          retain_days: 7
+          keep_minimum_runs: 10
+
+      # 发布统一交给下游 publish job：所有机型进【一个】Release，
+      # 这里只负责把本机型固件传成 artifact，不再各自建 tag。
+  # 缓存轮换：所有机型共用一条前缀（subtarget 固定 zx279133），
+  # 因此只需一个 job。不传 KEY，让脚本自己保留「创建时间最新」的一代。
+  cache-rollover:
+    name: Roll cache
+    needs: [prepare, build]
+    if: ${{ !cancelled() && needs.prepare.outputs.count != '0' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      # ⚠ concurrency 里不能用 env 上下文（只认 github / needs / inputs / matrix / vars / strategy），
+      #   这里只按 ref 串行；轮换本身幂等（同前缀只留最新一代）
+      group: zwrt-cache-rollover-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Roll cache generations
+        continue-on-error: true
+        run: |
+          S="$GITHUB_WORKSPACE/scripts/zwrt-cache.sh"
+          dos2unix "$S" 2>/dev/null || true
+          # SOURCE / REPO_BRANCH / SUBTARGET / HOST_MODE 来自 workflow 级 env，
+          # 前缀由脚本现算（与 build 的 key 同一函数），保证清的永远是这条线
+          PREFIX=$(bash "$S" prefix | sed -n 's/^prefix=//p' | head -1)
+          [ -n "$PREFIX" ] || { echo "::warning::算不出前缀，跳过轮换"; exit 0; }
+          echo "轮换前缀: $PREFIX"
+          PREFIX="$PREFIX" KEY='' bash "$S" rollover
+
+  # 单一 Release 发布：聚合本轮所有机型固件到一个 Release
+  #   · build job 不再各自建 tag，只传 OpenWrt_firmware_<device>_<date> artifact
+  #   · Release 资产只保留两类：
+  #       ① 每个机型整目录打成一个 zip，包内文件名原样保留（owut/ASU 可用）
+  #       ② 平铺的 sysupgrade 固件包（文件名自带机型 + 时间戳，天然不冲突）
+  #     仅产出 initramfs.itb 的机型（IMAGES :=）只在 ZIP 里，不进平铺
+  #   · 固定 tag = zwrt-batch-<分支>，重编更新同一个滚动页；
+  #     默认先清掉该 Release 里非白名单的历史资产（PRUNE_RELEASE=false 可关）。
+  publish:
+    name: Publish one release
+    needs: [prepare, build]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all firmware artifacts
+        uses: actions/download-artifact@v5
+        continue-on-error: true
+        with:
+          # 只匹配机型包；OpenWrt_firmware_ALL_* 是本 job 自己上传的总包，别套娃
+          pattern: OpenWrt_firmware_zwrt-*
+          path: all-firmwares
+          merge-multiple: false   # 各机型 profiles.json / sha256sums 同名，合并会互相覆盖
+
+      - name: Check downloaded artifacts
+        id: chk
+        run: |
+          if [ -d all-firmwares ] && [ -n "$(ls -A all-firmwares 2>/dev/null)" ]; then
+            echo "has=true" >> "$GITHUB_OUTPUT"
+            echo "已收齐 $(find all-firmwares -mindepth 1 -maxdepth 1 -type d | wc -l) 份机型固件"
+          else
+            echo "has=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::本轮没有固件 artifact（可能全部失败或 UPLOAD_FIRMWARE=false）"
+          fi
+
+      # 总 artifact：一次下载拿全，仍按机型分目录
+      - name: Upload merged artifact
+        if: steps.chk.outputs.has == 'true'
+        uses: actions/upload-artifact@v5
+        with:
+          name: OpenWrt_firmware_ALL_${{ github.run_id }}
+          path: all-firmwares
+          retention-days: 14
+
+      - name: Flatten assets & write release notes
+        id: prep
+        if: steps.chk.outputs.has == 'true'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, hashlib, os, re, shutil, zipfile
+
+          os.makedirs('release-assets', exist_ok=True)
+          rows = []
+          for d in sorted(glob.glob('all-firmwares/OpenWrt_firmware_zwrt-*')):
+              if not os.path.isdir(d):
+                  continue
+              art = os.path.basename(d)
+              dev = art[len('OpenWrt_firmware_'):]
+              dev = re.sub(r'_\d{10,14}$', '', dev)     # 去掉尾部 FILE_DATE
+
+              # ① 整机目录 -> zip，包内相对路径不变，解压即用
+              zname = 'OpenWrt_firmware_%s.zip' % dev
+              zp = os.path.join('release-assets', zname)
+              with zipfile.ZipFile(zp, 'w', zipfile.ZIP_DEFLATED) as z:
+                  for root, _, files in os.walk(d):
+                      for f in sorted(files):
+                          p = os.path.join(root, f)
+                          z.write(p, os.path.relpath(p, d))
+
+              # ② 平铺：只放 sysupgrade 固件包；initramfs.itb / manifest / profiles.json /
+              #    sha256sums 等其余产物只留在机型 zip 里，不进 Release。
+              #    多机型撞名时加机型前缀防覆盖。
+              for f in sorted(glob.glob(os.path.join(d, '*'))):
+                  if not os.path.isfile(f):
+                      continue
+                  b = os.path.basename(f)
+                  low = b.lower()
+                  if 'sysupgrade' not in low or low.endswith(('.manifest', '.json', '.sig', '.sha256', '.md5', '.txt')):
+                      continue
+                  out = b
+                  if os.path.exists(os.path.join('release-assets', out)):
+                      out = '%s-%s' % (dev, out)
+                  shutil.copy2(f, os.path.join('release-assets', out))
+
+              rows.append((dev, zname, hashlib.sha256(open(zp, 'rb').read()).hexdigest()))
+
+          branch = os.environ.get('REPO_BRANCH') or 'next'
+          tag = 'zwrt-batch-' + re.sub(r'[^A-Za-z0-9._-]', '-', branch)
+          now = os.popen("TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S'").read().strip()
+          n = len(rows)
+
+          lines = [
+              '## ZWRT 批量编译固件（单一 Release）',
+              '',
+              '| 项 | 值 |',
+              '| --- | --- |',
+              '| 机型数 | %d |' % n,
+              '| 源码 | %s |' % (os.environ.get('REPO_URL') or ''),
+              '| 分支 | `%s` |' % branch,
+              '| subtarget | `zx279133` |',
+              '| 作者 | `%s` |' % (os.environ.get('FW_AUTHOR') or 'qwe'),
+              '| 触发 | [run #%s](%s/%s/actions/runs/%s) |' % (
+                  os.environ.get('GITHUB_RUN_ID'), os.environ.get('GITHUB_SERVER_URL'),
+                  os.environ.get('GITHUB_REPOSITORY'), os.environ.get('GITHUB_RUN_ID')),
+              '| 生成时间 | %s (Shanghai) |' % now,
+              '',
+              '### 资产说明',
+              '',
+              '- `OpenWrt_firmware_<机型>.zip`：该机型**完整固件目录**（含 `profiles.json` / `sha256sums` / `*-initramfs.itb` 等），解压即用；owut/ASU 所需文件都在包内，无需另外下载',
+              '- 平铺的 `*sysupgrade*`：sysupgrade 固件包，文件名自带机型与时间戳，可直接下载刷机；仅产出 `initramfs.itb` 的机型（`IMAGES :=` 为空）没有 sysupgrade，请从对应机型 ZIP 里取',
+              '- Release 只保留以上两类资产；其余产物请从对应机型的 ZIP 里取',
+              '',
+              '### 机型整机包校验和',
+              '',
+              '| 机型 | ZIP | SHA256 |',
+              '| --- | --- | --- |',
+          ]
+          lines += ['| `%s` | `%s` | `%s` |' % r for r in rows]
+          lines += [
+              '',
+              '---',
+              '> 固定 tag `zwrt-batch-%s` 为滚动发布页；`FW_TS_NAME=true` 时 sysupgrade 名带时间戳，同名新包会累积，按时间戳取最新。非白名单的历史资产默认在发布前清理。' % branch,
+              '> 安装前请确认机型与 ZWRT 仓库的刷机说明一致；SR7420 等机型需要外部 uboot/header 才会产出 sysupgrade。',
+          ]
+          with open('release.txt', 'w', encoding='utf-8') as fp:
+              fp.write('\n'.join(lines) + '\n')
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as fp:
+              fp.write('release_tag=%s\n' % tag)
+              fp.write('count=%d\n' % n)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as fp:
+              fp.write('### 单一 Release\n\n- tag: `%s`\n- 机型数: %d\n' % (tag, n))
+          print('已生成 %d 份整机 zip，tag=%s，资产共 %d 个' % (
+              n, tag, len(os.listdir('release-assets'))))
+          PY
+
+      # 滚动 tag 不会自动清旧资产：把历史累积的非白名单文件（initramfs / manifest /
+      # profiles.json / sha256sums 等）删掉，页面只剩 zip + sysupgrade。
+      # 这些内容在每个机型 zip 里都有一份，删除不会丢产物；不想清理把 prune_release 设 false。
+      - name: Prune stale release assets
+        if: env.UPLOAD_RELEASE == 'true' && env.PRUNE_RELEASE == 'true' && steps.chk.outputs.has == 'true' && steps.prep.outputs.count != '0'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.prep.outputs.release_tag }}
+        run: |
+          REL_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.id' 2>/dev/null || true)
+          if [ -z "$REL_ID" ]; then
+            echo "Release $TAG 还不存在，跳过清理"
+            exit 0
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$REL_ID/assets" \
+            --jq '.[].name' 2>/dev/null \
+          | while IFS= read -r a; do
+              [ -n "$a" ] || continue
+              case "$a" in
+                OpenWrt_firmware_*.zip|*sysupgrade*) echo "保留: $a"; continue ;;
+              esac
+              echo "删除非白名单资产: $a"
+              gh release delete-asset "$TAG" "$a" --repo "$GITHUB_REPOSITORY" -y 2>/dev/null || true
+            done
+
+      - name: Upload firmware to ONE release
+        if: env.UPLOAD_RELEASE == 'true' && steps.chk.outputs.has == 'true' && steps.prep.outputs.count != '0'
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.prep.outputs.release_tag }}
+          name: ZWRT 批量固件 ${{ github.run_id }}
+          body_path: release.txt
+          make_latest: true
+          fail_on_unmatched_files: false
+          # 双 glob 兜底：即便 release-assets 里混进别的文件，也只传这两类
+          files: |
+            release-assets/*.zip
+            release-assets/*sysupgrade*
