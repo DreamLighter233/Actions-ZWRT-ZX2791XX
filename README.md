@@ -1,71 +1,68 @@
-# ZWRT GitHub Actions 编译流程
+# Actions-ZWRT-ZX279133
 
-为 ZWRT（ZTE ZX279133 / ZX279132，subtarget `zx279133`）构建的完整 GitHub Actions 编译流程。
-源码来源：[fxfall/ZWRT](https://github.com/fxfall/ZWRT)（upstream）。
+基于 [Actions-PonWrt-AN758X](https://github.com/qwe-qaq/Actions-PonWrt-AN758X) 移植的 **ZWRT** GitHub Actions 编译流程。
+适用 ZTE ZX279133 / ZX279132（subtarget `zx279133`，37 个机型），源码取自 [fxfall/ZWRT](https://github.com/fxfall/ZWRT)（upstream）或 [qwe-qaq/ZWRT](https://github.com/qwe-qaq/ZWRT)（fork）。
 
-## 目录结构
+## 工作流
 
-```text
-.github/workflows/
-  build-zwrt.yml          单机型构建（对应 758x 的 build-ponwrt.yml）
-  Build-ZWRT-all.yml      批量构建：矩阵 + 聚合发布单一 Release（对应 Build-PonWrt-all.yml）
-  warm-cache.yml          预热 / 保活工具链缓存（对应 warm-cache.yml）
-  cache-keepalive.yml     缓存保活：每 3 天真恢复一次（对应 cache-keepalive.yml）
-  cache-clean.yml         缓存清理：rollover / backup / prefix / all / runs（对应 cache-clean.yml）
-scripts/
-  zwrt-cache.sh           整体构建缓存助手（key / prepare / freeze / rollover / pack / unpack / status）
-  cache-roll.jq           gh cache list JSON → 该删的旧代（分组规则与 zwrt-cache.sh 一致）
-  defconfig.sh            唯一一次 make defconfig（不吞退出码）
-  validate-config.sh      defconfig 之后的闭环校验（机型 / 关键包 / DEVICE_PACKAGES / WiFi / 主题 / 可选包）
-  stamp-firmware.sh       sysupgrade 文件名加时间戳 + 同步 profiles.json / sha256sums
-  prepare-build-host.sh   host 侧 Go / BPF / Python 预编译加速（prebuilt_host=true）
-  prepare-rust.sh         host 侧 Rust 用 rustup 替代源码自举
-  rust-prebuilt.mk        新 Rust 布局：用预编译 Rust 覆盖 HostBuild
-  ensure-rust-links.sh    编译前复核 CARGO / rustc 入口，缺则补软链接
-  patch-cargo-offline.sh  摘掉 cargo 的 --frozen/--offline（留 --locked）
-configs/
-  chip-map.txt            <profile> <chip> <wifi_stack> 单一数据源（37 个机型）
-  profiles.txt            全量机型清单（37 个）
-  profiles-wifi6.txt / profiles-wifi7.txt / profiles-nowifi.txt   WiFi 分组清单（18 / 4 / 15）
-  extra-wifi6.config / extra-wifi7-ath12k.config / extra-wifi7-mt7996.config / extra-nowifi.config
-                          分组 diffconfig（含 WIFI_FORCE 区块）
-  optional-packages.config  可选包 diffconfig（默认 =y 的 6 个 LuCI 插件 + 注释掉的可选项）
-  optional-packages.txt     optional_packages 输入的白名单
-diy-part1.sh              可选插件 / 本地包注入（packages/<包名>/ → package/zwrt-custom/）
-diy-part2.sh              时区定制（config_generate 默认值 + uci-defaults + zoneinfo-asia）
-```
+| 文件 | 用途 | 触发 |
+| --- | --- | --- |
+| `build-zwrt.yml` | 单机型编译 + 发布 | 手动 / dispatch |
+| `Build-ZWRT-all.yml` | 多机型矩阵编译，聚合到一个 Release | 手动 / dispatch |
+| `warm-cache.yml` | 预热 / 刷新编译缓存 | 手动 · 每周一 03:17 |
+| `cache-keepalive.yml` | 每 3 天真恢复一次缓存，防过期 | 每 3 天 00:00 |
+| `cache-clean.yml` | 清理缓存 / 旧运行记录 | 手动 · 每周一 04:20 |
 
-## 使用顺序
+## 快速开始
 
-1. **先预热缓存**（首次 / 换分支 / 换 host 模式时）：`Actions → Warm Build Cache (ZWRT) → Run workflow`
-   - `source`、`branch`、`prebuilt_host` 三项必须和后面 build 的输入**完全一致**，否则算出来的缓存前缀对不上；
-   - 只想省时间可以选「预编译」；要与默认构建完全一致的缓存就用「预编译」这一档。
-2. **单机型编译**：`Build ZWRT (ZTE ZX279133)`，选 `source` / `branch` / `profile` 等。
-3. **批量编译**：`Actions Build ZWRT ALL (ZTE ZX279133)`，`profiles` 留空或填 `all` = 全部 37 个机型，
-   也可填 `zte_g7615v2,zte_f7615tv3` 只编指定机型。结果聚合到同一个 Release（tag：`zwrt-batch-<分支>`）。
-4. 日常维护：`cache-keepalive`（每 3 天自动，保活 actions/cache）、`cache-clean`（每周一自动 rollover，或手动选择模式）。
+1. **预热缓存**（首次、换源码 / 分支时）：运行 `Warm Build Cache (ZWRT)`，`prebuilt_host` 选「预编译」。
+2. **单机验证**：运行 `Build ZWRT (ZTE ZX279133)`，默认 `fxfall/ZWRT` + `next` + `zte_g7615av5`。
+3. **批量编译**：运行 `Actions Build ZWRT ALL (ZTE ZX279133)`，`profiles=all` 编全部 37 个，也可填 `zte_g7615v2,zte_f7615tv3`。
+4. **取固件**：单机型 tag `zwrt-zx279133-<profile>-<host_mode>-<分支>`；批量 tag `zwrt-batch-<分支>`。
 
+> `warm-cache`、`build-zwrt`、`Build-ZWRT-all` 三处的 `source` / `branch` / `prebuilt_host` 必须一致，否则缓存前缀对不上。
 
+## 输入参数
 
-## 配置体系
+| 输入 | 默认 | 说明 |
+| --- | --- | --- |
+| `source` | `fxfall/ZWRT` | 取 `fork` 时用 qwe-qaq/ZWRT |
+| `branch` | `next` | fork 的 `feat/sk-d849l` 直接手填 |
+| `profile` / `profiles` | `zte_g7615av5` / `all` | 见[机型](#机型)；`chip` 默认 `auto` |
+| `auto_extra_config` | `auto` | 按分组套用 `configs/extra-*.config`；`off` 仅保留最小配置（带 WiFi 机型仍强制 `WIFI_FORCE`） |
+| `package_config` | `configs/optional-packages.config` | 可选包 diffconfig，`none` 不追加 |
+| `optional_packages` | 空 | `pkg` 开启、`-pkg` 关闭，白名单见 `configs/optional-packages.txt` |
+| `extra_config` | 空 | 自定义 diffconfig，优先于自动套用 |
+| `theme` | `argon` | `argon` / `design` / `aerowrt` / `bootstrap` / `none` |
+| `scope` | `firmware` | `toolchain-only` 只编工具链并写缓存 |
+| `prebuilt_host` | `true` | Go / Rust / LLVM 用预编译，失败自动退回源码编译 |
+| `fw_ts_name` | `true` | sysupgrade 名加 `_YYYY-MM-DD_HHMMSS`，同步 `profiles.json` / `sha256sums` |
+| `upload_release` / `prune_release` | `true` / `true` | 发布到 Release；清理非白名单历史资产 |
+| `fw_author` | `qwe` | Release 说明署名，不改 `VERSION_NUMBER` |
+| `ignore_cache` / `release_backup` / `ssh` | `false` / `true` / `false` | 强制重编 / Release 备份通道 / tmate |
+| `max_parallel`（批量） | `3` | 矩阵并发数 |
 
-```text
-可复现的 .config 来源（都在 make defconfig 之前写入 .config，由 defconfig 展开一次）：
-  1. 3 行最小配置   CONFIG_TARGET_zte=y
-                    CONFIG_TARGET_zte_zx279133=y
-                    CONFIG_TARGET_zte_zx279133_DEVICE_<profile>=y
-  2. 分组 diffconfig configs/extra-{wifi6,wifi7-ath12k,wifi7-mt7996,nowifi}.config
-                    wifi6 / wifi7 的 # WIFI_FORCE_BEGIN ~ END 区块会被无条件补齐
-  3. 可选包         configs/optional-packages.config（=y 决定编译；可选机型专属包不在此写）
-  4. 主题 / 插件    theme 与 optional_packages 输入在最后 set_sym 覆盖
-  5. diy-part2.sh   时区（config_generate 默认值 + files/etc/uci-defaults/99-timezone-cn + zoneinfo-asia）
-```
+`warm-cache.yml` 用 `force` 强制重编；`cache-clean.yml` 用 `mode`（`rollover` / `backup` / `prefix` / `all` / `runs`）选清理方式。
 
-`diy-part1.sh` 只做「把包放进来」：本仓库默认不带第三方包，把标准 OpenWrt 包目录放到
-`packages/<包名>/`（含 `Makefile`）即会被拷到 `package/zwrt-custom/`，并执行
-`make prepare-tmpinfo` 重建索引；是否编译仍由 `package_config` / `optional_packages` 决定。
+## 配置与产物
 
-## 机型表（`configs/chip-map.txt`）
+- `.config` 只写 3 行最小配置：`CONFIG_TARGET_zte=y`、`CONFIG_TARGET_zte_zx279133=y`、`CONFIG_TARGET_zte_zx279133_DEVICE_<profile>=y`；`extra-*.config`、`optional-packages.config`、`theme`、`optional_packages` 随后补齐，`make defconfig` 只展开一次。
+- `diy-part1.sh` 把 `packages/<包名>/` 注入 `package/zwrt-custom/` 并重建包索引；`diy-part2.sh` 将默认时区改为 `CST-8` / `Asia/Shanghai`。
+- `validate-config.sh` 在 defconfig 后硬校验：机型符号与 `tmp/.targetinfo`、ZTE 关键包、`DEVICE_PACKAGES` 闭环、WiFi 分组、主题、可选包。
+- 缓存前缀 `zwrt-<源>-<分支>-zx279133-<prebuilt|source>`，同源同分支所有机型共用；key 以 40 位上游提交号结尾，工具链编完先存 `-early`；只缓存 `.ccache` + `staging_dir/host*` + `tool*`，`dl` 源码包按周单独缓存。
+- Release `cache-backup` 下的 `.tzst`（≤ 2 GiB）兜底，`actions/cache` 过期后仍可恢复。
+- 产物在 `bin/targets/zte/zx279133/`：`*-initramfs.itb`、部分机型 `*-squashfs-sysupgrade.bin`、`profiles.json`、`sha256sums` 等；仅出 initramfs 的机型（`IMAGES :=` 为空）只进批量 ZIP，不平铺。
+
+## 注意事项
+
+- `skyworth_sk-d849l` 只在 fork：`source=fork` + `branch=feat/sk-d849l`；源码里没有该机型时校验阶段会列出可用 `Target-Profile`。
+- `zte_zxslc-sr7420` 需外部 `SR7420_UBOOT_BIN` / `SR7420_HEADER_BIN` 才出 sysupgrade，CI 通常只有 initramfs（预期）。
+- 不要往 `.config` 写 `CONFIG_TARGET_DEVICE_*`，会覆盖机型自带的 `DEVICE_PACKAGES`。
+
+## 机型
+
+<details>
+<summary>37 个机型：zx279133 × 32 / zx279132 × 5；wifi6 18 / wifi7 4 / nowifi 15（单一数据源 <code>configs/chip-map.txt</code>）</summary>
 
 | profile | chip | wifi_stack | 分组 |
 | --- | --- | --- | --- |
@@ -107,27 +104,14 @@ diy-part2.sh              时区定制（config_generate 默认值 + uci-default
 | `zte_zxslc-sr1010-max` | zx279133 | none | nowifi |
 | `zte_zxslc-sr7420` | zx279133 | ath12k | wifi7 |
 
-合计 37 个：`zx279133` 32 个 + `zx279132` 5 个；分组 wifi6 18 / wifi7 4 / nowifi 15。
-其中 `skyworth_sk-d849l` 只在 `qwe-qaq/ZWRT`（`source=fork`、分支 `feat/sk-d849l`）里；
-其余 36 个在 `fxfall/ZWRT:next` 中。分支里没有该机型时，`validate-config.sh` 对
-`tmp/.targetinfo` 的硬校验会直接失败并在日志里列出可用 `Target-Profile`。
+</details>
 
-## 缓存规则
+## 致谢
 
-- **前缀**：`zwrt-<源站 slug>-<分支 slug>-zx279133-<prebuilt|source>`，只由源站 / 分支 / subtarget / host 模式决定，
-  所以**同源同分支下所有机型、所有提交共用一条前缀**，`restore-keys: 前缀-` 永远能命中上一代。
-- **key**：`前缀-<上游 40 位提交号>`；`-early` 后缀用于工具链一编完时的提前保存（同一 key 只能存一次）。
-- **内容**：`.ccache` + `staging_dir/host*` + `staging_dir/tool*`（不缓存 `target-*`，那部分每轮重编）。
-- **恢复后**：`zwrt-cache.sh prepare` 刷新非 target 戳并写 `tmp/.build`；`CACHE_EXACT=true` 时保留 tools/toolchain 的 compile 戳。
-- **Release 备份**：`cache-backup` Release 下的 `<key>.tzst`（≤ 2 GiB），同前缀只留最新一份；`cache-clean` 的 `backup` 模式按 `-[0-9a-f]{40}.tzst` 剥前缀。
-- **dl 缓存**：`zwrt-dl-<源站 slug>-<分支>-<YYYYWW>`，只在 `make download` 成功后才存。
-- **轮换**：`rollover`（build 收尾 / 批量 / 预热都做一次）与 `cache-clean` 默认模式都走 `cache-roll.jq`：
-  剥 `-early` → 剥 40 位 sha → 剥 6 位周号分组，组内优先保留非 `-early` 正式 key。
-
-## 产物与发布规则
-
-- 产物目录：`bin/targets/zte/zx279133/`（`*-initramfs.itb`、部分机型 `*-squashfs-sysupgrade.bin`、`profiles.json`、`sha256sums`、`*.manifest`）。
-- `FW_TS_NAME=true`：仅 `*-squashfs-sysupgrade*.bin` / `*.itb` 追加 `_YYYY-MM-DD_HHMMSS(Shanghai)`，同步 `profiles.json` 的 `name` / `sha256` 并重算 `sha256sums`；`initramfs.itb` 保持原名。
-  仅产出 `initramfs.itb` 的机型（`IMAGES :=` 为空）不会改名，只输出 warning。
-- 单机型：artifact `OpenWrt_firmware_zwrt-zx279133-<profile>-<host_mode>_<时间>`，Release tag `zwrt-zx279133-<profile>-<host_mode>-<分支>`（滚动更新，保留最近 10 个 tag）。
-- 批量：每个机型一个 ZIP（内含完整固件目录）+ 平铺的 `*sysupgrade*`，聚合到 tag `zwrt-batch-<分支>`；`OpenWrt_firmware_ALL_<run_id>` 为总 artifact；`prune_release=true` 时发布前清理非白名单历史资产。
+- [fxfall/ZWRT](https://github.com/fxfall/ZWRT) — ZWRT 源码与板级支持（`target/linux/zte`、`package/zte` 等）。
+- [qwe-qaq/ZWRT](https://github.com/qwe-qaq/ZWRT) — fork 源码与新增板级（`feat/sk-d849l`）。
+- [qwe-qaq/Actions-PonWrt-AN758X](https://github.com/qwe-qaq/Actions-PonWrt-AN758X)、[pbs05/ponwrt](https://github.com/pbs05/ponwrt) — 本流程的蓝本（缓存编排、构建步骤、产物规则）。
+- [OpenWrt](https://github.com/openwrt/openwrt)、[ImmortalWrt](https://github.com/immortalwrt/immortalwrt) — 构建系统与 feeds。
+- [VIKINGYFY/OpenWRT-CI](https://github.com/VIKINGYFY/OpenWRT-CI) — 缓存脚本的原始思路。
+- ZWRT 社区与板级调试贡献者（LED、USB、Wi-Fi 等实机验证与 issue 反馈）。
+- 第三方 Actions：[actions/checkout](https://github.com/actions/checkout)、[actions/cache](https://github.com/actions/cache)、[actions/upload-artifact](https://github.com/actions/upload-artifact)、[actions/download-artifact](https://github.com/actions/download-artifact)、[softprops/action-gh-release](https://github.com/softprops/action-gh-release)、[mxschmitt/action-tmate](https://github.com/mxschmitt/action-tmate)、[Mattraks/delete-workflow-runs](https://github.com/Mattraks/delete-workflow-runs)、[dev-drprasad/delete-older-releases](https://github.com/dev-drprasad/delete-older-releases)。
