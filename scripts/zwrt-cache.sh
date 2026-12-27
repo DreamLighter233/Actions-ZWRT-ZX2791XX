@@ -93,8 +93,9 @@ cmd_key() {
   out "ccache_key=$cc_key"
   env_out "CACHE_PREFIX=$prefix"
   env_out "CACHE_KEY=$key"
-  env_out "CCACHE_PREFIX=$cc_prefix"
-  env_out "CCACHE_KEY=$cc_key"
+  # ⚠ 别用 CCACHE_* 命名（ccache 自己读 CCACHE_PREFIX 当编译器前缀程序，撞名会让所有编译报 "No such file or directory"）
+  env_out "ZWRT_CCACHE_PREFIX=$cc_prefix"
+  env_out "ZWRT_CCACHE_KEY=$cc_key"
 
   echo "========================================"
   echo "源站      : ${SOURCE:-?}"
