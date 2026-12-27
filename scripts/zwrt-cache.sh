@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # zwrt-cache.sh —— ZWRT 整体构建缓存助手（移植自 VIKINGYFY/OpenWRT-CI / 758x 的 pwrt-cache.sh）
-#   缓存对象：staging_dir/host*、staging_dir/tool*、.ccache（不含 target-*）。
+#   构建缓存对象：staging_dir/host*、staging_dir/tool*（不含 target-*）；
 #   key = 前缀 + 工具链指纹（tools/ toolchain/ include/ scripts/ rules.mk Makefile feeds.conf.default 的 git 树哈希）；
 #   与上游 HEAD 解耦：上游只改 target/、package/ 时 key 不变，工具链缓存仍精确命中；前缀用于 restore-keys 回退。
+#   ccache 单独滚动缓存：.ccache，key = zwrt-ccache-<源>-<分支>-<subtarget>-<mode>-<run_id>-<attempt>，
+#   恢复按前缀取最新一份，每轮编译成功存新的一份（actions/cache 的 key 不可覆盖）；旧代由 rollover 清掉只留最新。
 #   恢复后必须 prepare（刷新非 target 戳 + 写 tmp/.build），否则 make 不认账会全量重编。
 #   子命令: key <dir> | prefix | prepare <dir> | rollover | pack <ow> <out> | unpack <ow> <in> | status <dir>
 #   环境变量: SOURCE / REPO_BRANCH / SUBTARGET / HOST_MODE 参与前缀；REPORT_DIR 默认 /tmp
@@ -73,19 +75,26 @@ toolchain_fingerprint() {
 cmd_key() {
   cd "$OW" || { echo "::error::无法进入 $OW"; exit 1; }
 
-  local commit tc_hash prefix key
+  local commit tc_hash prefix key cc_prefix cc_key
   commit=$(git rev-parse HEAD 2>/dev/null) || commit=unknown
   tc_hash=$(toolchain_fingerprint 2>/dev/null) || tc_hash=""
   [ -n "$tc_hash" ] || { echo "::warning::工具链指纹计算失败，退回 unknown"; tc_hash=unknown; }
   prefix=$(cache_prefix)
   key="${prefix}-${tc_hash}"
+  # ccache 滚动缓存：前缀由构建缓存前缀派生（rollover 里也按同一规则反推）；key 每轮唯一才能把新累计的对象存回去
+  cc_prefix="zwrt-ccache-${prefix#zwrt-}"
+  cc_key="${cc_prefix}-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-1}"
 
   out "commit=$commit"
   out "toolchain_hash=$tc_hash"
   out "prefix=$prefix"
   out "key=$key"
+  out "ccache_prefix=$cc_prefix"
+  out "ccache_key=$cc_key"
   env_out "CACHE_PREFIX=$prefix"
   env_out "CACHE_KEY=$key"
+  env_out "CCACHE_PREFIX=$cc_prefix"
+  env_out "CCACHE_KEY=$cc_key"
 
   echo "========================================"
   echo "源站      : ${SOURCE:-?}"
@@ -95,6 +104,7 @@ cmd_key() {
   echo "工具链指纹: $tc_hash（tools/ toolchain/ include/ scripts/ rules.mk Makefile feeds.conf.default）"
   echo "前缀      : $prefix"
   echo "本次 key  : $key"
+  echo "ccache key: $cc_key"
   echo "========================================"
 }
 
@@ -313,12 +323,37 @@ cmd_rollover() {
               --json id,key --jq '.[] | [.id,.key] | @tsv' 2>/dev/null || true)"
 
   echo "轮换完成：删除 $deleted 个，失败 $failed 个"
+
+  # ccache 滚动缓存：每轮编译成功都会存一份新 key（内容累计增长），只留创建时间最新的一份
+  local cc_prefix cc_newest cc_del=0 cc_fail=0
+  cc_prefix="zwrt-ccache-${prefix#zwrt-}"
+  cc_newest=$(gh cache list -R "$repo" --key "${cc_prefix}-" --limit 100 \
+                --json key,createdAt \
+                --jq 'sort_by(.createdAt) | reverse | .[0].key // ""' 2>/dev/null || true)
+  if [ -z "$cc_newest" ] || [ "$cc_newest" = "null" ]; then
+    echo "${cc_prefix}- 下暂无 ccache 缓存，跳过"
+    return 0
+  fi
+  echo "ccache：保留最新 $cc_newest，删除 ${cc_prefix}- 下的旧份"
+  while IFS=$'\t' read -r id k; do
+    [ -n "${id:-}" ] || continue
+    [ "$k" = "$cc_newest" ] && continue
+    echo "删除旧 ccache: $k (id=$id)"
+    if gh cache delete "$id" -R "$repo" 2>/dev/null; then
+      cc_del=$(( cc_del + 1 ))
+    else
+      cc_fail=$(( cc_fail + 1 ))
+      echo "::warning::删除失败 $k"
+    fi
+  done <<< "$(gh cache list -R "$repo" --key "${cc_prefix}-" --limit 100 \
+              --json id,key --jq '.[] | [.id,.key] | @tsv' 2>/dev/null || true)"
+  echo "ccache 轮换完成：保留 1 份，删除 $cc_del 个，失败 $cc_fail 个"
 }
 
 # pack / unpack —— Release 备份通道（actions/cache 7 天回收，Release 资产不会）。
-# 只打缓存路径的那三个目录（相对路径），与 actions/cache 的 path 逐字一致。
+# 只打 staging_dir 三个大件（相对路径），与 actions/cache 的构建缓存 path 逐字一致；
+# ⚠ .ccache 不进 Release 备份：它每轮累计增长（可达 1~2 GB），由 actions/cache 滚动缓存单独维护。
 cache_paths() {   # 打印要打包的顶层条目（不存在的跳过）
-  [ -e .ccache ] && echo ".ccache"
   ls -d staging_dir/host staging_dir/hostpkg staging_dir/toolchain* 2>/dev/null
   return 0
 }
@@ -388,7 +423,9 @@ cmd_status() {
     echo "=== .ccache ==="
     if [ -d .ccache ]; then
       printf '%-52s %s\n' ".ccache" "$(du -sh .ccache 2>/dev/null | cut -f1)"
-      [ -x staging_dir/host/bin/ccache ] && staging_dir/host/bin/ccache -s 2>/dev/null | head -12
+      local cc_bin=""
+      [ -x staging_dir/host/bin/ccache ] && cc_bin="staging_dir/host/bin/ccache" || cc_bin=$(command -v ccache 2>/dev/null || true)
+      [ -n "$cc_bin" ] && CCACHE_DIR="$PWD/.ccache" "$cc_bin" -s 2>/dev/null | head -12
     else
       echo "（未启用 ccache）"
     fi

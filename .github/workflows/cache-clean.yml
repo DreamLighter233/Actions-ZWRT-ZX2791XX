@@ -20,7 +20,7 @@ on:
           - all
           - runs
       prefix:
-        description: 'mode=prefix 时要删的前缀（如 zwrt-fxfall-ZWRT-next-zx279133-prebuilt）'
+        description: 'mode=prefix 时要删的前缀（如 zwrt-fxfall-ZWRT-next-zx279133-prebuilt 或 zwrt-ccache-fxfall-ZWRT-next-zx279133-prebuilt）'
         required: false
         default: ''
       workflow:
@@ -230,7 +230,7 @@ jobs:
               gh cache list -R "$GITHUB_REPOSITORY" --limit 200 \
                 --json id,key,createdAt > all.json
 
-              # 「代」的划分见 scripts/cache-roll.jq：去 40 位工具链指纹 / 去 6 位周号，每组只留最新的
+              # 「代」的划分见 scripts/cache-roll.jq：去 40 位工具链指纹 / 去 6 位周号 / ccache 去 -<run_id>-<attempt>，每组只留最新的
               # ⚠ jq 程序单独放 .jq 文件：heredoc 结束标记要顶格，与 YAML block scalar 的缩进冲突
               jq -r -f "$GITHUB_WORKSPACE/scripts/cache-roll.jq" all.json > del.tsv
 

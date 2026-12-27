@@ -4,7 +4,8 @@ name: Warm Build Cache (ZWRT)
 #   主流程靠 restore-keys 前缀回退必定能接到预热出来的这一代。
 #   key = 前缀 + 工具链指纹（tools/toolchain/include/scripts/rules.mk/Makefile/feeds.conf.default 的 git 树哈希），
 #   与上游 HEAD 解耦：上游只改 target/、package/ 时同一份缓存继续精确命中。
-#   一份缓存 = staging_dir/host* + staging_dir/tool* + .ccache；actions/cache + Release 两条通道同时写。
+#   一份构建缓存 = staging_dir/host* + staging_dir/tool*；actions/cache + Release 两条通道同时写。
+#   .ccache 由主流程的滚动缓存单独维护（预热只编 tools/toolchain，不编 target 包，不碰 ccache）。
 #   矩阵只有 host_mode 一个维度（前缀 zwrt-<源站>-<分支>-zx279133-<host_mode>，同分支所有机型共用）。
 #   用途：冷启动（主流程不必现编工具链）；保活（刷新 lastAccessedAt，避开 7 天回收）。
 
@@ -73,8 +74,8 @@ env:
   DIY_P1_SH: diy-part1.sh
   FORCE_REBUILD: ${{ github.event.inputs.force == 'true' && 'true' || 'false' }}
   IGNORE_CACHE: ${{ github.event.inputs.force == 'true' && 'true' || 'false' }}
+  # 预热只编 tools/toolchain，不编 target 包；ccache 由主流程滚动缓存维护，这里不启用
   USE_CCACHE: false
-  # 与主流程一致：ccache 上限，别让它把 10GB 配额吃光
   CCACHE_MAXSIZE: 2G
   TZ: Asia/Shanghai
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -182,7 +183,6 @@ jobs:
           git clone "$REPO_URL" -b "$REPO_BRANCH" --single-branch --depth=1 openwrt
           ln -sf "$CACHE_ROOT" "$GITHUB_WORKSPACE/openwrt"
           cd openwrt
-          mkdir -p .ccache
           echo "commit: $(git rev-parse --short HEAD)"
 
       # key / 恢复 / 恢复后处理：与主流程逐字同源
@@ -205,7 +205,6 @@ jobs:
             ${{ steps.cache-key.outputs.key }}-early
             ${{ steps.cache-key.outputs.prefix }}-
           path: |
-            ${{ env.CACHE_ROOT }}/.ccache
             ${{ env.CACHE_ROOT }}/staging_dir/host*
             ${{ env.CACHE_ROOT }}/staging_dir/tool*
 
@@ -416,7 +415,6 @@ jobs:
         with:
           key: ${{ steps.cache-key.outputs.key }}
           path: |
-            ${{ env.CACHE_ROOT }}/.ccache
             ${{ env.CACHE_ROOT }}/staging_dir/host*
             ${{ env.CACHE_ROOT }}/staging_dir/tool*
 

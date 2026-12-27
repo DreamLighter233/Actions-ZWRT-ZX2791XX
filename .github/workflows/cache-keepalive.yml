@@ -45,14 +45,19 @@ jobs:
                  | "\(.createdAt)\t\(.sizeInBytes/1048576|floor)MB\t\(.key)"' all.json \
             | sort -r
 
-          # 同族判定与 scripts/cache-roll.jq 一致：剥 -early → 剥 40 位工具链指纹 → 剥 6 位周号；
-          # 每族只取一条去恢复（dl 互为超集，不必全下），优先不带 -early 的正式 key（-early 只有 tools/toolchain）。
+          # 同族判定与 scripts/cache-roll.jq 一致：
+          #   构建缓存剥 -early → 剥 40 位工具链指纹 → 剥 6 位周号；
+          #   ccache 滚动缓存（zwrt-ccache-*）剥尾部 -<run_id>-<attempt>；
+          # 每族只取一条去恢复（dl 互为超集，ccache 每份都是累计快照，不必全下），
+          # 优先不带 -early 的正式 key（-early 只有 tools/toolchain）。
           KEYS=$(jq -r '
             [ .[] | select(.key | startswith("zwrt-")) ]
             | group_by(.key
-                | sub("-early$"; "")
-                | sub("-[0-9a-f]{40}$"; "")
-                | sub("-[0-9]{6}$"; ""))
+                | if startswith("zwrt-ccache-") then
+                    sub("-[0-9]+-[0-9]+$"; "")
+                  else
+                    (sub("-early$"; "") | sub("-[0-9a-f]{40}$"; "") | sub("-[0-9]{6}$"; ""))
+                  end)
             | map(
                 (sort_by(.createdAt) | reverse) as $g
                 | (($g | map(select(.key | endswith("-early") | not)) | first)
