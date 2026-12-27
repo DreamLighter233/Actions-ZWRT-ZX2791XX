@@ -47,7 +47,7 @@
 ## 配置与产物
 
 - `.config` 只写 3 行最小配置：`CONFIG_TARGET_zte=y`、`CONFIG_TARGET_zte_zx279133=y`、`CONFIG_TARGET_zte_zx279133_DEVICE_<profile>=y`；`extra-*.config`、`optional-packages.config`、`theme`、`optional_packages` 随后补齐，`make defconfig` 只展开一次。
-- `diy-part1.sh` 把 `packages/<包名>/` 注入 `package/zwrt-custom/` 并重建包索引；`diy-part2.sh` 将默认时区改为 `CST-8` / `Asia/Shanghai`。
+- `diy-part1.sh` 把 `packages/<包名>/` 注入 `package/zwrt-custom/`，并从 [xxxpush/xxmesh](https://github.com/xxxpush/xxmesh)（`zmesh`、`luci-app-zmesh`）与 [xxxpush/xxmesh-agent](https://github.com/xxxpush/xxmesh-agent)（`zmesh-agent`）注入 zmesh 相关包（同时移除源码内建 `package/fxfall/zmesh*` 避免同名冲突，`ADD_ZMESH=false` 可跳过），随后重建包索引；`diy-part2.sh` 将默认时区改为 `CST-8` / `Asia/Shanghai`。
 - `validate-config.sh` 在 defconfig 后硬校验：机型符号与 `tmp/.targetinfo`、ZTE 关键包、`DEVICE_PACKAGES` 闭环、WiFi 分组、主题、可选包。
 - 缓存前缀 `zwrt-<源>-<分支>-zx279133-<prebuilt|source>`，同源同分支所有机型共用；key 结尾是 40 位工具链指纹（`tools/`、`toolchain/`、`include/`、`scripts/`、`rules.mk`、`Makefile`、`feeds.conf.default` 的 git 树哈希），与上游提交解耦——上游只改 `target/`、`package/` 时不换 key，直接复用工具链缓存；工具链编完先存 `-early`；只缓存 `.ccache` + `staging_dir/host*` + `tool*`，`dl` 源码包按周单独缓存。
 - Release `cache-backup` 下的 `.tzst`（≤ 2 GiB）兜底，`actions/cache` 过期后仍可恢复。
@@ -58,6 +58,7 @@
 - `skyworth_sk-d849l` 只在 fork：`source=fork` + `branch=feat/sk-d849l`；源码里没有该机型时校验阶段会列出可用 `Target-Profile`。
 - `zte_zxslc-sr7420` 需外部 `SR7420_UBOOT_BIN` / `SR7420_HEADER_BIN` 才出 sysupgrade，CI 通常只有 initramfs（预期）。
 - 不要往 `.config` 写 `CONFIG_TARGET_DEVICE_*`，会覆盖机型自带的 `DEVICE_PACKAGES`。
+- `configs/optional-packages.config` 默认启用 `luci-app-zmesh` 与 `zmesh-agent`（均取自 xxxpush 仓库的 `main` 分支）。xxmesh 是通用上游版，不含 ZWRT 源码内建版的 ZTE RoomPON（原厂 G1615 FTTR 从机纳管）、`zmesh-sched`、`zmesh-backhaul` 初始化与 `ucode-mod-nl80211` 依赖；需要这些时把 `ADD_ZMESH` 设为 `false` 并改用内建包即可。
 
 ## 机型
 
@@ -111,6 +112,7 @@
 - [fxfall/ZWRT](https://github.com/fxfall/ZWRT) — ZWRT 源码与板级支持（`target/linux/zte`、`package/zte` 等）。
 - [qwe-qaq/ZWRT](https://github.com/qwe-qaq/ZWRT) — fork 源码与新增板级（`feat/sk-d849l`）。
 - [qwe-qaq/Actions-PonWrt-AN758X](https://github.com/qwe-qaq/Actions-PonWrt-AN758X)、[pbs05/ponwrt](https://github.com/pbs05/ponwrt) — 本流程的蓝本（缓存编排、构建步骤、产物规则）。
+- [xxxpush/xxmesh](https://github.com/xxxpush/xxmesh)、[xxxpush/xxmesh-agent](https://github.com/xxxpush/xxmesh-agent) — ZMesh 控制端 / LuCI 与受控端微代理（`diy-part1.sh` 注入）。
 - [OpenWrt](https://github.com/openwrt/openwrt)、[ImmortalWrt](https://github.com/immortalwrt/immortalwrt) — 构建系统与 feeds。
 - [VIKINGYFY/OpenWRT-CI](https://github.com/VIKINGYFY/OpenWRT-CI) — 缓存脚本的原始思路。
 - ZWRT 社区与板级调试贡献者（LED、USB、Wi-Fi 等实机验证与 issue 反馈）。

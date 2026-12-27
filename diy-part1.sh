@@ -1,8 +1,9 @@
 #!/bin/bash
-# diy-part1.sh —— 本地包 / 可选插件注入（cwd = ZWRT 源码根；feeds 之后、生成 .config 之前）
-#   把本仓库 packages/<包名>/ 拷进 package/zwrt-custom/ 并重建包索引；
-#   要让包装进固件还需在 configs/optional-packages.config 里写 CONFIG_PACKAGE_<名>=y（两处必须一起改）。
-#   额外插件可在第 2 节按示例 git clone / cp 进来。
+# diy-part1.sh —— 本地包 / zmesh 注入（cwd = ZWRT 源码根；feeds 之后、生成 .config 之前）
+#   1) 本仓库 packages/<包名>/ → package/zwrt-custom/
+#   2) xxxpush/xxmesh（zmesh、luci-app-zmesh）与 xxxpush/xxmesh-agent（zmesh-agent）→ 同上，
+#      并删源码内建 package/fxfall/zmesh、package/fxfall/zmesh-agent 避免同名包重复定义
+#   注入后统一重建包索引；要让包装进固件还需在 configs/optional-packages.config 写 CONFIG_PACKAGE_<名>=y。
 
 set -uo pipefail
 
@@ -14,6 +15,9 @@ echo "=========================================="
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 PKG_SRC="$REPO_DIR/packages"
 DST="package/zwrt-custom"
+
+NEED_INDEX=0
+EXPECT=""
 
 # 1) 本地包：packages/<包名>/（各自必须带 Makefile）
 if [ -d "$PKG_SRC" ]; then
@@ -28,33 +32,70 @@ if [ -d "$PKG_SRC" ]; then
     echo "ℹ packages/ 下没有可用包，跳过本地包注入"
   else
     mkdir -p "$DST"
-    N=0
     for p in "${PKGS[@]}"; do
       rm -rf "$DST/$p"
       cp -r "$PKG_SRC/$p" "$DST/$p"
       echo "✅ 注入本地包: $p"
-      N=$((N + 1))
+      EXPECT="$EXPECT $p"
     done
-
-# 重建包索引；失败只 warning，缺的符号由 defconfig + validate-config.sh 点名
-    if ! make prepare-tmpinfo V=s > /tmp/prepare-tmpinfo.log 2>&1; then
-      echo "::warning::make prepare-tmpinfo 失败，本地包可能识别不到（尾部日志如下）"
-      tail -30 /tmp/prepare-tmpinfo.log || true
-    else
-      echo "✅ 已重建包索引（make prepare-tmpinfo），共注入 ${N} 个本地包"
-    fi
-
-    for p in "${PKGS[@]}"; do
-      if ! grep -q "^Package: $p\$" tmp/.packageinfo 2>/dev/null; then
-        echo "::warning::tmp/.packageinfo 里没有 Package: $p —— 即使 config 写 =y 也会被 defconfig 剔除"
-      fi
-    done
+    NEED_INDEX=1
   fi
 else
   echo "ℹ 无 packages/ 目录，跳过本地包注入（仅使用 ZWRT 源码树与 feeds 内建包）"
 fi
 
-# 2) 可选插件拉取（按需启用）：git clone → cp 进 package/zwrt-custom → make prepare-tmpinfo V=s，
-#    并在 configs/optional-packages.config 里把对应项改成 =y（或直接用 optional_packages 输入）。
+# 2) ZMesh（跨厂商 Mesh 控制端 + 受控端微代理）：源 xxxpush/xxmesh、xxxpush/xxmesh-agent
+#    ADD_ZMESH=false 可整体跳过（此时仍用源码内建 package/fxfall/zmesh*）
+: "${ADD_ZMESH:=true}"
+ZMESH_REPO="${ZMESH_REPO:-https://github.com/xxxpush/xxmesh}"
+ZMESH_AGENT_REPO="${ZMESH_AGENT_REPO:-https://github.com/xxxpush/xxmesh-agent}"
+ZMESH_BRANCH="${ZMESH_BRANCH:-main}"
+
+if [ "$ADD_ZMESH" = "true" ]; then
+  # 内建同名包（package/fxfall/zmesh、package/fxfall/zmesh-agent）先删掉，否则重复定义
+  rm -rf package/fxfall/zmesh package/fxfall/zmesh-agent
+  echo "🧹 已移除源码内建 zmesh / zmesh-agent（改用 xxxpush 仓库）"
+
+  TMPD="$(mktemp -d)"
+  clone_pkg() {   # clone_pkg <仓库 URL> <包目录名...>
+    local url="$1"; shift
+    local tmp="$TMPD/$(basename "$url")" p
+    if ! git clone -q --depth 1 -b "$ZMESH_BRANCH" "$url" "$tmp"; then
+      echo "::error::拉取 $url 失败（分支 $ZMESH_BRANCH）"
+      return 1
+    fi
+    for p in "$@"; do
+      [ -f "$tmp/$p/Makefile" ] || { echo "::error::$url 下缺 $p/Makefile"; return 1; }
+      mkdir -p "$DST"
+      rm -rf "$DST/$p"
+      cp -r "$tmp/$p" "$DST/$p"
+      echo "✅ 注入 $url: $p"
+    done
+  }
+
+  clone_pkg "$ZMESH_REPO" zmesh luci-app-zmesh || exit 1
+  clone_pkg "$ZMESH_AGENT_REPO" zmesh-agent || exit 1
+  rm -rf "$TMPD"
+
+  # zmesh 目录是多包（zmeshd-ir / zmeshd / zmesh-ctl / zmesh-mod-*），校验代表包名
+  EXPECT="$EXPECT zmeshd-ir zmeshd zmesh-ctl luci-app-zmesh zmesh-agent"
+  NEED_INDEX=1
+fi
+
+# 3) 重建包索引（任何注入后跑一次）；失败只 warning，缺的符号由 defconfig + validate-config.sh 点名
+if [ "$NEED_INDEX" -eq 1 ]; then
+  if ! make prepare-tmpinfo V=s > /tmp/prepare-tmpinfo.log 2>&1; then
+    echo "::warning::make prepare-tmpinfo 失败，注入的包可能识别不到（尾部日志如下）"
+    tail -30 /tmp/prepare-tmpinfo.log || true
+  else
+    echo "✅ 已重建包索引（make prepare-tmpinfo）"
+  fi
+  for p in $EXPECT; do
+    if ! grep -q "^Package: $p\$" tmp/.packageinfo 2>/dev/null; then
+      echo "::warning::tmp/.packageinfo 里没有 Package: $p —— 即使 config 写 =y 也会被 defconfig 剔除"
+    fi
+  done
+fi
+
 echo "✅ diy-part1.sh 完成"
 exit 0
