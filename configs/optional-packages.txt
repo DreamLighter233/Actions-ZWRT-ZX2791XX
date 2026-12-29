@@ -30,3 +30,32 @@ CONFIG_KERNEL_BPF_SYSCALL
 CONFIG_KERNEL_BPF_EVENTS
 CONFIG_DEVEL
 CONFIG_TARGET_ROOTFS_INITRAMFS
+
+# --- U 盘 / USB 存储工具组（与 optional-packages.config 的 =y 对齐；短名即可，勿加 CONFIG_PACKAGE_ 前缀）---
+kmod-usb-storage         # USB 大容量存储驱动（依赖 kmod-scsi-core）
+kmod-usb-storage-uas     # USB 3.x UAS 硬盘盒
+kmod-usb-storage-extras  # 罕见 USB 桥接芯片（按需）
+kmod-fs-autofs4          # blockd 自动挂载依赖
+kmod-fs-ext4
+kmod-fs-exfat
+kmod-fs-vfat             # 自带 AddDepends/nls(cp437 iso8859-1 utf8)
+kmod-fs-ntfs3
+block-mount
+blockd
+blkid
+lsblk
+fdisk
+cfdisk
+sfdisk
+partx-utils
+wipefs
+e2fsprogs
+tune2fs
+resize2fs
+badblocks
+exfat-mkfs
+exfat-fsck
+dosfstools
+usbutils                 # lsusb
+ntfs-3g                  # FUSE 版 NTFS 驱动（已有 ntfs3，按需）
+ntfs-3g-utils            # ntfsfix 等，修 NTFS U 盘（按需）
