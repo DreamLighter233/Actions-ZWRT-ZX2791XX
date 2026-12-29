@@ -6,7 +6,7 @@ name: Warm Build Cache (ZWRT)
 #   与上游 HEAD 解耦：上游只改 target/、package/ 时同一份缓存继续精确命中。
 #   一份构建缓存 = staging_dir/host* + staging_dir/tool*；actions/cache + Release 两条通道同时写。
 #   .ccache 由主流程的滚动缓存单独维护（预热只编 tools/toolchain，不编 target 包，不碰 ccache）。
-#   矩阵只有 host_mode 一个维度（前缀 zwrt-<源站>-<分支>-zx279133-<host_mode>，同分支所有机型共用）。
+#   矩阵只有 host_mode 一个维度（前缀 zwrt-<源站>-<分支>-<subtarget>-<host_mode>）；预热 SUBTARGETS 第一项。
 #   用途：冷启动（主流程不必现编工具链）；保活（刷新 lastAccessedAt，避开 7 天回收）。
 
 on:
@@ -70,6 +70,7 @@ env:
   SOURCE: ${{ github.event.inputs.source || 'fxfall/ZWRT' }}
   REPO_URL: ${{ github.event.inputs.source == 'fork' && 'https://github.com/qwe-qaq/ZWRT' || 'https://github.com/fxfall/ZWRT' }}
   REPO_BRANCH: ${{ github.event.inputs.branch || 'next' }}
+  # subtarget 默认 zx279133；clone 后由 scripts/resolve-subtarget.sh 按上游 SUBTARGETS 覆写（chip=auto）
   SUBTARGET: zx279133
   DIY_P1_SH: diy-part1.sh
   FORCE_REBUILD: ${{ github.event.inputs.force == 'true' && 'true' || 'false' }}
@@ -185,6 +186,11 @@ jobs:
           cd openwrt
           echo "commit: $(git rev-parse --short HEAD)"
 
+          # 与本仓库主流程同口径解析 subtarget（chip=auto → SUBTARGETS 第一项）
+          ST="$(bash "$GITHUB_WORKSPACE/scripts/resolve-subtarget.sh" "$BUILD_ROOT/openwrt" auto)"
+          echo "$ST" >> "$GITHUB_ENV"
+          echo "✅ ${ST#SUBTARGET=}"
+
       # key / 恢复 / 恢复后处理：与主流程逐字同源
       - name: Compute cache key
         id: cache-key
@@ -296,8 +302,8 @@ jobs:
 
           {
             echo "CONFIG_TARGET_zte=y"
-            echo "CONFIG_TARGET_zte_zx279133=y"
-            [ -n "$PROF" ] && echo "CONFIG_TARGET_zte_zx279133_DEVICE_${PROF}=y"
+            echo "CONFIG_TARGET_zte_${SUBTARGET}=y"
+            [ -n "$PROF" ] && echo "CONFIG_TARGET_zte_${SUBTARGET}_DEVICE_${PROF}=y"
           } > .config
           echo "✅ 预热用最小 .config（机型: ${PROF:-未选，仅目标平台}）"
 
@@ -484,7 +490,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "### Warm Cache — zx279133 / ${{ matrix.host_mode }}"
+            echo "### Warm Cache — ${SUBTARGET} / ${{ matrix.host_mode }}"
             echo ""
             echo "- key: \`${{ steps.cache-key.outputs.key }}\`"
             echo "- actions/cache 命中: ${{ steps.cache-restore.outputs.cache-matched-key || '无' }}"

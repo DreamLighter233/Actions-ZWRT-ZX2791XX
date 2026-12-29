@@ -1,11 +1,11 @@
 name: Build ZWRT (ZTE ZX279133)
 
-# 单机型构建：以 758x 的 build-ponwrt.yml 为骨架，按 ZWRT（subtarget zx279133）适配
+# 单机型构建：以 758x 的 build-ponwrt.yml 为骨架，按 ZWRT 适配（subtarget 按上游 SUBTARGETS 自动解析）
 #   源码 fxfall/ZWRT（upstream）/ qwe-qaq/ZWRT（fork），默认分支 next
-#   缓存前缀 zwrt-<源站>-<分支>-zx279133-<prebuilt|source>
+#   缓存前缀 zwrt-<源站>-<分支>-<subtarget>-<prebuilt|source>（next 只有 zx279133；nnp 另拆 zx279132）
 #   缓存：构建缓存（前缀-工具链指纹，staging host*/tool*）+ ccache 滚动缓存（zwrt-ccache-前缀-<run_id>-<attempt>，.ccache）
 #   配置：3 行最小 .config + configs/extra-<分组>.config + configs/optional-packages.config
-#   产物：bin/targets/zte/zx279133/
+#   产物：bin/targets/zte/<subtarget>/
 
 env:
   BUILD_ROOT: /workdir
@@ -29,7 +29,8 @@ env:
   TZ: Asia/Shanghai
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   REPO_BRANCH: ${{ github.event.inputs.branch || 'next' }}
-  # subtarget 固定 zx279133（两代芯片共用）；须与 scripts/zwrt-cache.sh 的前缀一致
+  # subtarget 默认 zx279133；clone 后由 scripts/resolve-subtarget.sh 按上游 SUBTARGETS + CHIP 覆写
+  # 须与 scripts/zwrt-cache.sh 的前缀口径一致
   SUBTARGET: zx279133
   PROFILE: ${{ github.event.inputs.profile || 'zte_g7615av5' }}
   CHIP_INPUT: ${{ github.event.inputs.chip || 'auto' }}
@@ -371,6 +372,14 @@ jobs:
           # 先建空目录：actions/cache 遇到不存在的 path 会跳过该条目
           mkdir -p .ccache
 
+          # upstream 可能拆分 subtarget（next: 仅 zx279133；nnp: zx279133 + zx279132）。
+          # 在 Compute cache key 之前覆写，缓存前缀 / .config / 产物目录才会跟着走对。
+          ST="$(bash "$GITHUB_WORKSPACE/scripts/resolve-subtarget.sh" "$BUILD_ROOT/openwrt" "${CHIP:-auto}")"
+          echo "$ST" >> "$GITHUB_ENV"
+          ST="${ST#SUBTARGET=}"
+          echo "DEVICE_NAME=zwrt-${ST}-${PROFILE}-${HOST_MODE}" >> "$GITHUB_ENV"
+          echo "✅ ${ST}"
+
       # 缓存 key = 前缀 + 工具链指纹（tools/toolchain/include/scripts/rules.mk/Makefile/feeds.conf.default）；
       # 上游只改 target/、package/ 时 key 不变，工具链缓存照常精确命中；机型不进前缀，同分支所有机型共用
       - name: Compute cache key
@@ -535,10 +544,10 @@ jobs:
           # 3 行最小 .config：目标平台 + subtarget + 机型
           cat > .config <<EOF
           CONFIG_TARGET_zte=y
-          CONFIG_TARGET_zte_zx279133=y
-          CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}=y
+          CONFIG_TARGET_zte_${SUBTARGET}=y
+          CONFIG_TARGET_zte_${SUBTARGET}_DEVICE_${PROFILE}=y
           EOF
-          echo "✅ 已生成最小 .config：zte / zx279133 / DEVICE_${PROFILE}"
+          echo "✅ 已生成最小 .config：zte / ${SUBTARGET} / DEVICE_${PROFILE}"
 
           set_sym() {
             local sym="$1" val="$2"
@@ -1369,7 +1378,7 @@ jobs:
           # 必须绝对路径：bin 是指向 /workdir 的符号链接，upload-artifact 遍历符号链接不可靠
           path: ${{ env.BUILD_ROOT }}/openwrt/bin
 
-      # 产物在 bin/targets/zte/zx279133/（ZX279132 机型也在此，仅文件名前缀不同）；只删 packages/
+      # 产物在 bin/targets/zte/<subtarget>/；只删 packages/
       - name: Organize files
         id: organize
         if: env.UPLOAD_FIRMWARE == 'true' && steps.compile.outputs.status == 'success'

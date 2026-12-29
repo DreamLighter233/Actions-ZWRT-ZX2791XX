@@ -20,7 +20,7 @@ on:
           - all
           - runs
       prefix:
-        description: 'mode=prefix 时要删的前缀（如 zwrt-fxfall-ZWRT-next-zx279133-prebuilt 或 zwrt-ccache-fxfall-ZWRT-next-zx279133-prebuilt）'
+        description: 'mode=prefix 时要删的前缀（如 zwrt-fxfall-ZWRT-next-zx279133-prebuilt、zwrt-fxfall-ZWRT-nnp-zx279132-prebuilt 或 zwrt-ccache-...-prebuilt）'
         required: false
         default: ''
       workflow:
@@ -117,7 +117,7 @@ jobs:
                 echo "（release $CACHE_RELEASE 不存在）"; exit 0
               fi
 
-              # 资产名 zwrt-<源>-<分支>-zx279133-<指纹40>.tzst，去掉工具链指纹即前缀，同前缀只留 createdAt 最新
+              # 资产名 zwrt-<源>-<分支>-<subtarget>-<指纹40>.tzst，去掉工具链指纹即前缀，同前缀只留 createdAt 最新
               LAST=""
               gh release view "$CACHE_RELEASE" -R "$GITHUB_REPOSITORY" \
                 --json assets -q '.assets[] | "\(.createdAt) \(.name)"' |

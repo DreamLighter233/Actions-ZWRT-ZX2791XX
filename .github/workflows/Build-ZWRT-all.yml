@@ -2,7 +2,7 @@ name: Actions Build ZWRT ALL (ZTE ZX279133)
 
 # 批量构建：一次触发 → prepare 生成机型矩阵 → 每机型一个 job（步骤与 build-zwrt.yml 同源）→ publish 聚合成一个 Release
 #   profiles 留空 / all = configs/profiles.txt 全部 37 个机型；也可写 a,b,c（逗号 / 空格 / 分号分隔，自动去重）
-#   缓存前缀不含机型（zwrt-<源站>-<分支>-zx279133-<host_mode>），同源同分支所有机型共用，故只轮换一条前缀
+#   缓存前缀不含机型（zwrt-<源站>-<分支>-<subtarget>-<host_mode>）；同源同分支同 subtarget 共用，每个 subtarget 一条前缀
 #   缓存：构建缓存（前缀-工具链指纹，staging host*/tool*）+ ccache 滚动缓存（zwrt-ccache-前缀-<run_id>-<attempt>，.ccache）
 #   ccache 滚动缓存每轮存新 key，只让 matrix.first 的 job 存，避免 37 个 job 抢同一个 key
 #   发布统一由 publish 聚合到固定 tag zwrt-batch-<分支>
@@ -31,7 +31,8 @@ env:
   TZ: Asia/Shanghai
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   REPO_BRANCH: ${{ github.event.inputs.branch || 'next' }}
-  # subtarget 固定 zx279133（两代芯片共用）；须与 scripts/zwrt-cache.sh 的前缀一致
+  # subtarget 默认 zx279133；每个 matrix job 在 clone 后按上游 SUBTARGETS + CHIP 覆写
+  # 须与 scripts/zwrt-cache.sh 的前缀口径一致
   SUBTARGET: zx279133
   CHIP_INPUT: auto
   EXTRA_CONFIG: ${{ github.event.inputs.extra_config || '' }}
@@ -251,7 +252,7 @@ jobs:
           {
             echo "### 机型矩阵"
             echo ""
-            echo "- 机型数：${#items[@]}（subtarget 固定为 zx279133，芯片 / 无线栈由 configs/chip-map.txt 判定）"
+            echo "- 机型数：${#items[@]}（subtarget 按上游 SUBTARGETS + 芯片自动解析；芯片 / 无线栈由 configs/chip-map.txt 判定）"
             echo "- 并发上限：${maxp}"
             echo "- 机型：${profiles[*]}"
             echo ""
@@ -424,6 +425,13 @@ jobs:
           # 先建空目录：actions/cache 遇到不存在的 path 会跳过该条目
           mkdir -p .ccache
 
+          # 每个 job 独立解析：nnp 分支的 zx279132 机型必须用 CONFIG_TARGET_zte_zx279132_DEVICE_*
+          ST="$(bash "$GITHUB_WORKSPACE/scripts/resolve-subtarget.sh" "$BUILD_ROOT/openwrt" "${CHIP:-auto}")"
+          echo "$ST" >> "$GITHUB_ENV"
+          ST="${ST#SUBTARGET=}"
+          echo "DEVICE_NAME=zwrt-${ST}-${PROFILE}-${HOST_MODE}" >> "$GITHUB_ENV"
+          echo "✅ ${ST}"
+
       # 缓存 key = 前缀 + 工具链指纹（tools/toolchain/include/scripts/rules.mk/Makefile/feeds.conf.default）；
       # 上游只改 target/、package/ 时 key 不变，工具链缓存照常精确命中；机型不进前缀，同分支所有机型共用
       - name: Compute cache key
@@ -588,10 +596,10 @@ jobs:
           # 3 行最小 .config：目标平台 + subtarget + 机型
           cat > .config <<EOF
           CONFIG_TARGET_zte=y
-          CONFIG_TARGET_zte_zx279133=y
-          CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}=y
+          CONFIG_TARGET_zte_${SUBTARGET}=y
+          CONFIG_TARGET_zte_${SUBTARGET}_DEVICE_${PROFILE}=y
           EOF
-          echo "✅ 已生成最小 .config：zte / zx279133 / DEVICE_${PROFILE}"
+          echo "✅ 已生成最小 .config：zte / ${SUBTARGET} / DEVICE_${PROFILE}"
 
           set_sym() {
             local sym="$1" val="$2"
@@ -1363,7 +1371,7 @@ jobs:
 
       # 同一份内容换个介质存到 Release（缓存 7 天回收，Release 永久）。先传后删
       - name: Save cache to Release backup
-        # 所有机型共用同一前缀（zx279133），只让首个 job 传，避免并发 --clobber 互相覆盖
+        # 同 subtarget 共用一条前缀，只让首个 job 传，避免并发 --clobber 互相覆盖
         if: >-
           env.RELEASE_BACKUP == 'true'
           && success()
@@ -1426,7 +1434,7 @@ jobs:
           # 必须绝对路径：bin 是指向 /workdir 的符号链接，upload-artifact 遍历符号链接不可靠
           path: ${{ env.BUILD_ROOT }}/openwrt/bin
 
-      # 产物在 bin/targets/zte/zx279133/（ZX279132 机型也在此，仅文件名前缀不同）；只删 packages/
+      # 产物在 bin/targets/zte/<subtarget>/；只删 packages/
       - name: Organize files
         id: organize
         if: env.UPLOAD_FIRMWARE == 'true' && steps.compile.outputs.status == 'success'
@@ -1496,7 +1504,7 @@ jobs:
         run: |
           S="$GITHUB_WORKSPACE/scripts/zwrt-cache.sh"
           dos2unix "$S" 2>/dev/null || true
-          # SOURCE / REPO_BRANCH / SUBTARGET / HOST_MODE 来自 workflow 级 env，前缀由脚本现算
+          # SOURCE / REPO_BRANCH / SUBTARGET / HOST_MODE 来自 env（SUBTARGET 可由 resolve-subtarget.sh 覆写），前缀由脚本现算
           PREFIX=$(bash "$S" prefix | sed -n 's/^prefix=//p' | head -1)
           [ -n "$PREFIX" ] || { echo "::warning::算不出前缀，跳过轮换"; exit 0; }
           echo "轮换前缀: $PREFIX"
@@ -1595,7 +1603,7 @@ jobs:
               '| 机型数 | %d |' % n,
               '| 源码 | %s |' % (os.environ.get('REPO_URL') or ''),
               '| 分支 | `%s` |' % branch,
-              '| subtarget | `zx279133` |',
+              '| subtarget | 按机型芯片自动（next: zx279133；nnp: zx279133 / zx279132） |',
               '| 作者 | `%s` |' % (os.environ.get('FW_AUTHOR') or 'qwe'),
               '| 触发 | [run #%s](%s/%s/actions/runs/%s) |' % (
                   os.environ.get('GITHUB_RUN_ID'), os.environ.get('GITHUB_SERVER_URL'),
