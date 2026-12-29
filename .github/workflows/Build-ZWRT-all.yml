@@ -1,4 +1,4 @@
-name: Actions Build ZWRT ALL (ZTE ZX279133)
+name: Actions Build ZWRT ALL (ZTE ZX27913X)
 
 # 批量构建：一次触发 → prepare 生成机型矩阵 → 每机型一个 job（步骤与 build-zwrt.yml 同源）→ publish 聚合成一个 Release
 #   profiles 留空 / all = configs/profiles.txt 全部 37 个机型；也可写 a,b,c（逗号 / 空格 / 分号分隔，自动去重）
