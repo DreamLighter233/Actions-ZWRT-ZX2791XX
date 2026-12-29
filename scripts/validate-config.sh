@@ -30,15 +30,20 @@ if [ ! -f .config ]; then
   exit 1
 fi
 
+# subtarget 以 defconfig 后的 .config 为准（next 只有 zx279133；nnp 拆出 zx279132）
+CFG_SUBTARGET="$(sed -n 's/^CONFIG_TARGET_SUBTARGET="\(.*\)"$/\1/p' .config 2>/dev/null | head -1)"
+SUBTARGET="${CFG_SUBTARGET:-${SUBTARGET:-zx279133}}"
+echo "subtarget=${SUBTARGET}（chip=${CHIP}）"
+
 # 1) 机型符号 + .targetinfo 双重校验
 echo "===== 机型校验 ====="
-if ! has_sym "CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}" y; then
-  echo "::error::机型 ${PROFILE} 的符号在 defconfig 后被剔除 —— 检查 profile 名称与分支是否匹配"
-  grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE_' .config | head -10 || true
+if ! has_sym "CONFIG_TARGET_zte_${SUBTARGET}_DEVICE_${PROFILE}" y; then
+  echo "::error::机型 ${PROFILE} 的符号在 defconfig 后被剔除 —— 检查 profile 名称、分支与 subtarget 是否匹配"
+  grep -E "^CONFIG_TARGET_zte_${SUBTARGET}_DEVICE_" .config | head -10 || true
   exit 1
 fi
-if ! has_sym 'CONFIG_TARGET_zte' y || ! has_sym 'CONFIG_TARGET_zte_zx279133' y; then
-  echo "::error::目标平台不是 ZTE SoCs / ZX279133 based boards"
+if ! has_sym 'CONFIG_TARGET_zte' y || ! has_sym "CONFIG_TARGET_zte_${SUBTARGET}" y; then
+  echo "::error::目标平台不是 ZTE SoCs / ${SUBTARGET} based boards"
   exit 1
 fi
 
@@ -57,8 +62,16 @@ echo "✅ 机型符号与 .targetinfo 均存在: ${PROFILE}（chip=${CHIP}）"
 
 # 2) 关键包（target.mk DEFAULT_PACKAGES + image/Config.in select）
 echo "===== 关键包校验 ====="
-MUST="kmod-zte-npu kmod-zte-fnoffload zte-core zx-sec-ctl kmod-npu-tun kmod-nf-flow kmod-nft-offload"
-SHOULD="kmod-tls libopenssl-devcrypto autocore luci-app-cpufreq"
+# nnp 分支用单体 kmod-nnp 取代 zte-npu / zte-fnoffload，且内核包集合有差异：
+# 必备只放源码里确定存在的包，其余降级为 warning，避免跨分支误杀。
+if [ -f package/kernel/nnp/Makefile ]; then
+  echo "ℹ 检测到 NNP 微码栈（package/kernel/nnp）"
+  MUST="kmod-nnp zte-core zx-sec-ctl"
+  SHOULD="kmod-npu-tun kmod-nf-flow kmod-nft-offload kmod-tls libopenssl-devcrypto autocore luci-app-cpufreq"
+else
+  MUST="kmod-zte-npu kmod-zte-fnoffload zte-core zx-sec-ctl kmod-npu-tun kmod-nf-flow kmod-nft-offload"
+  SHOULD="kmod-tls libopenssl-devcrypto autocore luci-app-cpufreq"
+fi
 MISSING=""
 for p in $MUST; do
   if ! has_pkg "$p" y; then

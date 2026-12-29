@@ -1,7 +1,7 @@
 # Actions-ZWRT-ZX279133
 
 基于 [Actions-PonWrt-AN758X](https://github.com/qwe-qaq/Actions-PonWrt-AN758X) 移植的 **ZWRT** GitHub Actions 编译流程。
-适用 ZTE ZX279133 / ZX279132（subtarget `zx279133`，37 个机型），源码取自 [fxfall/ZWRT](https://github.com/fxfall/ZWRT)（upstream）或 [qwe-qaq/ZWRT](https://github.com/qwe-qaq/ZWRT)（fork）。
+适用 ZTE ZX279133 / ZX279132（subtarget 按上游 `SUBTARGETS` 自动解析：`next` 仅 `zx279133`，`nnp` 拆出 `zx279132`），源码取自 [fxfall/ZWRT](https://github.com/fxfall/ZWRT)（upstream）或 [qwe-qaq/ZWRT](https://github.com/qwe-qaq/ZWRT)（fork）。
 
 ## 工作流
 
@@ -18,9 +18,24 @@
 1. **预热缓存**（首次、换源码 / 分支时）：运行 `Warm Build Cache (ZWRT)`，`prebuilt_host` 选「预编译」。
 2. **单机验证**：运行 `Build ZWRT (ZTE ZX279133)`，默认 `fxfall/ZWRT` + `next` + `zte_g7615av5`。
 3. **批量编译**：运行 `Actions Build ZWRT ALL (ZTE ZX279133)`，`profiles=all` 编全部 37 个，也可填 `zte_g7615v2,zte_f7615tv3`。
-4. **取固件**：单机型 tag `zwrt-zx279133-<profile>-<host_mode>-<分支>`；批量 tag `zwrt-batch-<分支>`。
+4. **取固件**：单机型 tag `zwrt-<subtarget>-<profile>-<host_mode>-<分支>`；批量 tag `zwrt-batch-<分支>`。
 
 > `warm-cache`、`build-zwrt`、`Build-ZWRT-all` 三处的 `source` / `branch` / `prebuilt_host` 必须一致，否则缓存前缀对不上。
+
+## 编译 nnp 分支
+
+`fxfall/ZWRT` 的 `nnp`（Native NPU Programmable Microcode Offload）是**公开测试分支**，把 subtarget 拆成 `zx279133` + `zx279132`，`zte_g7615` 等 132 机型的符号变成 `CONFIG_TARGET_zte_zx279132_DEVICE_<profile>`，驱动也由 `kmod-zte-npu` / `kmod-zte-fnoffload` 换成单体 `kmod-nnp`。
+
+本仓库已在 `Clone source code` 之后统一调用 `scripts/resolve-subtarget.sh`：读上游 `target/linux/zte/Makefile` 的 `SUBTARGETS`，结合 `configs/chip-map.txt` 里的芯片推导 subtarget，并覆写 `SUBTARGET` 与 `DEVICE_NAME`。缓存前缀、`.config` 三行、产物目录、`validate-config.sh` 的机型符号与关键包校验都会跟着走。`next` 分支行为完全不变（仍回退 `zx279133`）。
+
+操作：
+
+1. `Warm Build Cache (ZWRT)`：`branch=nnp`，其余参数与要编的构建一致（预热的是 `SUBTARGETS` 第一项 `zx279133`）。
+2. 单机型：`Build ZWRT (ZTE ZX279133)` 填 `branch=nnp`；133 机型直接可编，132 机型（如 `zte_g7615`、`zte_g7615a`、`zte_g100`）会自动切到 `zx279132`，产物在 `bin/targets/zte/zx279132/`，tag 前缀也变成 `zwrt-zx279132-...`。
+3. 批量：`Actions Build ZWRT ALL` 填 `branch=nnp`，矩阵里每个 job 各自解析；不存在的机型由 `validate-config.sh` 报出可用 `Target-Profile` 清单，按需从 `profiles` 输入里剔除。
+4. 想单独预热 132 的缓存，用单机型 `scope=toolchain-only` 跑一次 132 机型即可；批量构建里 `Save build cache` 每个 job 都会存，只有 ccache 滚动缓存 / Release 备份仍由 `matrix.first` 那个 job 负责。
+
+> `nnp` 仍在测试状态（ZX279132 完整实机压测未定版），CI 编译通过不代表能刷机用。
 
 ## 输入参数
 
@@ -46,17 +61,18 @@
 
 ## 配置与产物
 
-- `.config` 只写 3 行最小配置：`CONFIG_TARGET_zte=y`、`CONFIG_TARGET_zte_zx279133=y`、`CONFIG_TARGET_zte_zx279133_DEVICE_<profile>=y`；`extra-*.config`、`optional-packages.config`、`theme`、`optional_packages` 随后补齐，`make defconfig` 只展开一次。
+- `.config` 只写 3 行最小配置：`CONFIG_TARGET_zte=y`、`CONFIG_TARGET_zte_<subtarget>=y`、`CONFIG_TARGET_zte_<subtarget>_DEVICE_<profile>=y`；`extra-*.config`、`optional-packages.config`、`theme`、`optional_packages` 随后补齐，`make defconfig` 只展开一次。
 - `diy-part1.sh` 把 `packages/<包名>/` 注入 `package/zwrt-custom/`，并从 [xxxpush/xxmesh](https://github.com/xxxpush/xxmesh)（`zmesh`、`luci-app-zmesh`）与 [xxxpush/xxmesh-agent](https://github.com/xxxpush/xxmesh-agent)（`zmesh-agent`）注入 zmesh 相关包（同时移除源码内建 `package/fxfall/zmesh*` 避免同名冲突，`ADD_ZMESH=false` 可跳过），随后重建包索引；`diy-part2.sh` 将默认时区改为 `CST-8` / `Asia/Shanghai`。
 - `validate-config.sh` 在 defconfig 后硬校验：机型符号与 `tmp/.targetinfo`、ZTE 关键包、`DEVICE_PACKAGES` 闭环、WiFi 分组、主题、可选包。
-- 构建缓存前缀 `zwrt-<源>-<分支>-zx279133-<prebuilt|source>`，同源同分支所有机型共用；key 结尾是 40 位工具链指纹（`tools/`、`toolchain/`、`include/`、`scripts/`、`rules.mk`、`Makefile`、`feeds.conf.default` 的 git 树哈希），与上游提交解耦——上游只改 `target/`、`package/` 时不换 key，直接复用工具链缓存；工具链编完先存 `-early`；只缓存 `staging_dir/host*` + `staging_dir/tool*`，`dl` 源码包按周单独缓存。
-- ccache 默认开启（`USE_CCACHE=true`，上限 `CCACHE_MAXSIZE=2G`）：对象缓存在独立的滚动缓存 `zwrt-ccache-<源>-<分支>-zx279133-<prebuilt|source>-<run_id>-<attempt>` 里，每轮编译成功存新一份（批量只由 `matrix.first` 的 job 存），恢复时按前缀取最新；随编译逐轮累计增长（压缩后可达 ~1 GB），`rollover` 只保留最新一份。
+- 构建缓存前缀 `zwrt-<源>-<分支>-<subtarget>-<prebuilt|source>`，同源同分支同 subtarget 的机型共用；key 结尾是 40 位工具链指纹（`tools/`、`toolchain/`、`include/`、`scripts/`、`rules.mk`、`Makefile`、`feeds.conf.default` 的 git 树哈希），与上游提交解耦——上游只改 `target/`、`package/` 时不换 key，直接复用工具链缓存；工具链编完先存 `-early`；只缓存 `staging_dir/host*` + `staging_dir/tool*`，`dl` 源码包按周单独缓存。
+- ccache 默认开启（`USE_CCACHE=true`，上限 `CCACHE_MAXSIZE=2G`）：对象缓存在独立的滚动缓存 `zwrt-ccache-<源>-<分支>-<subtarget>-<prebuilt|source>-<run_id>-<attempt>` 里，每轮编译成功存新一份（批量只由 `matrix.first` 的 job 存），恢复时按前缀取最新；随编译逐轮累计增长（压缩后可达 ~1 GB），`rollover` 只保留最新一份。
 - Release `cache-backup` 下的 `.tzst`（≤ 2 GiB，只含 `staging_dir/host*` + `tool*`，不含 `.ccache`）兜底，`actions/cache` 过期后仍可恢复。
-- 产物在 `bin/targets/zte/zx279133/`：`*-initramfs.itb`、部分机型 `*-squashfs-sysupgrade.bin`、`profiles.json`、`sha256sums` 等；仅出 initramfs 的机型（`IMAGES :=` 为空）只进批量 ZIP，不平铺。
+- 产物在 `bin/targets/zte/<subtarget>/`：`*-initramfs.itb`、部分机型 `*-squashfs-sysupgrade.bin`、`profiles.json`、`sha256sums` 等；仅出 initramfs 的机型（`IMAGES :=` 为空）只进批量 ZIP，不平铺。
 
 ## 注意事项
 
 - `skyworth_sk-d849l` 只在 fork：`source=fork` + `branch=feat/sk-d849l`；源码里没有该机型时校验阶段会列出可用 `Target-Profile`。
+- `nnp` 分支的机型集合与 `next` 不完全一致（多了 `-nowifi` 变体），静态机型表只对两分支共有的 37 个 profile 生效；`validate-config.sh` 会对 `tmp/.targetinfo` 硬校验并列出可用机型。
 - `zte_zxslc-sr7420` 需外部 `SR7420_UBOOT_BIN` / `SR7420_HEADER_BIN` 才出 sysupgrade，CI 通常只有 initramfs（预期）。
 - 不要往 `.config` 写 `CONFIG_TARGET_DEVICE_*`，会覆盖机型自带的 `DEVICE_PACKAGES`。
 - `configs/optional-packages.config` 默认启用 `luci-app-zmesh` 与 `zmesh-agent`（均取自 xxxpush 仓库的 `main` 分支）。xxmesh 是通用上游版，不含 ZWRT 源码内建版的 ZTE RoomPON（原厂 G1615 FTTR 从机纳管）、`zmesh-sched`、`zmesh-backhaul` 初始化与 `ucode-mod-nl80211` 依赖；需要这些时把 `ADD_ZMESH` 设为 `false` 并改用内建包即可。
