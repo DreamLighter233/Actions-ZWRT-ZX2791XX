@@ -1,4 +1,4 @@
-name: Build ZWRT (ZTE ZX279133)
+name: Build ZWRT (ZTE ZX27913X)
 
 # 单机型构建：以 758x 的 build-ponwrt.yml 为骨架，按 ZWRT 适配（subtarget 按上游 SUBTARGETS 自动解析）
 #   源码 fxfall/ZWRT（upstream）/ qwe-qaq/ZWRT（fork），默认分支 next
